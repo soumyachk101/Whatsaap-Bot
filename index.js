@@ -4,6 +4,13 @@ import "dotenv/config";
 const standardBinPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
 process.env.PATH = Array.from(new Set([...standardBinPaths, ...(process.env.PATH || "").split(":")])).filter(Boolean).join(":");
 
+import { randomBytes } from "node:crypto";
+
+// Mint a cryptographically-random session secret when the operator has not
+// provided one (replaces the old hardcoded static key). Sessions minted this
+// way do not survive a restart — set SESSION_SECRET for that.
+const cryptoRandomSessionSecret = () => randomBytes(32).toString("hex");
+
 import startSock, { onNewSock } from "./connection.js";
 import getDate from "./functions/getDate.js";
 import memoryManager from "./functions/memoryUtils.js";
@@ -28,28 +35,57 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 
+// Trust exactly one proxy hop (Koyeb / a reverse proxy in front of the
+// container) so `req.ip` resolves to the REAL client address. Without this,
+// every request appears to come from the shared proxy IP, so the per-IP auth
+// throttle (routes/admin.js) would put all users in one bucket — one attacker
+// could lock out everyone's /api/pair and /api/login. In a plain-hosted
+// (no proxy) deployment this is a no-op: there is no X-Forwarded-For to read.
+app.set("trust proxy", 1);
+
+// CORS: never run wide-open (the old `origin: true` + credentials: true let
+// any attacker page make credentialed cross-origin calls to /api/admin/*).
+// Allow an explicit origin list from env, else same-origin only.
+const corsOrigins = (process.env.CORS_ORIGINS || "")
+	.split(",")
+	.map((s) => s.trim())
+	.filter(Boolean);
 app.use(
 	cors({
 		credentials: true,
-		origin: true, 
+		origin: corsOrigins.length > 0 ? corsOrigins : false,
 		optionsSuccessStatus: 200,
 	})
 );
 
+// Session secret: fail-safe — when SESSION_SECRET is unset we mint a
+// per-process secret instead of a static known string (which would allow
+// signature-less session forgery). Operators should still set SESSION_SECRET
+// for stable logins across restarts.
+const sessionSecret =
+	typeof process.env.SESSION_SECRET === "string" && process.env.SESSION_SECRET.trim().length >= 16
+		? process.env.SESSION_SECRET
+		: (() => {
+				console.warn(
+					"[session] SESSION_SECRET is unset or too short — minting a per-process secret; sessions will not survive restarts. Set SESSION_SECRET."
+				);
+				return cryptoRandomSessionSecret();
+			})();
+
 // Improved session configuration for both local and production
 const sessionMiddleware = session({
 	store: new SQLiteSessionStore(),
-	secret: process.env.SESSION_SECRET || "downloadbuddy-fallback-fixed-secret-key",
+	secret: sessionSecret,
 	resave: false,
 	saveUninitialized: false,
-	cookie: { 
-		// ONLY use secure cookies if NOT on localhost. 
+	cookie: {
+		// ONLY use secure cookies if NOT on localhost.
 		// Browsers block secure cookies on plain HTTP (localhost).
 		secure: false, // Set to false for compatibility, we handle security via httpOnly and sameSite
-		httpOnly: true, 
+		httpOnly: true,
 		maxAge: 24 * 60 * 60 * 1000, // 24 hours
 		sameSite: "lax"
-	}, 
+	},
 });
 
 app.use(sessionMiddleware);
@@ -95,8 +131,14 @@ app.get(["/admin", "/admin/*"], (req, res, next) => {
 
 let port = Number(process.env.PORT) || 8000;
 
+const wss = new WebSocketServer({
+	noServer: true,
+	maxPayload: 10 * 1024 * 1024,
+	perMessageDeflate: true,
+});
+
 function listenPort(p) {
-	const s = app.listen(p, "0.0.0.0", () => {
+	const server = app.listen(p, "0.0.0.0", () => {
 		console.log(`\nWeb-server running on port ${p}!\n` + getDate());
 		console.log(`🔗 QR / Pairing Page: http://localhost:${p}/`);
 		console.log(`🔗 Admin Dashboard  : http://localhost:${p}/admin\n`);
@@ -106,7 +148,12 @@ function listenPort(p) {
 			console.warn("[CobaltEngine] Startup notice:", err.message);
 		});
 	});
-	s.on("error", (err) => {
+	server.on("upgrade", (request, socket, head) => {
+		wss.handleUpgrade(request, socket, head, (webSocket) => {
+			wss.emit("connection", webSocket, request);
+		});
+	});
+	server.on("error", (err) => {
 		if (err.code === "EADDRINUSE") {
 			console.warn(`⚠️ Port ${p} is in use. Retrying on port ${p + 1}...`);
 			listenPort(p + 1);
@@ -114,16 +161,10 @@ function listenPort(p) {
 			console.error("Web-server error:", err.message);
 		}
 	});
-	return s;
+	return server;
 }
 
-const server = listenPort(port);
-
-const wss = new WebSocketServer({
-	server,
-	maxPayload: 10 * 1024 * 1024,
-	perMessageDeflate: true,
-});
+listenPort(port);
 
 // Helper to access session in WebSocket
 const getSession = (req) => {

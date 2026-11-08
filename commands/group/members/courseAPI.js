@@ -45,7 +45,7 @@ const handler = async (_sock, msg, from, args, msgInfoObj) => {
 			);
 		}
 
-		const lines = courses.map((course, index) => `${index + 1}. *${course.title}*\n🔗 ${course.url}`);
+		const lines = courses.map((course, index) => `${index + 1}. *${course.name}*\n🔗 ${course.url}`);
 		const text = [
 			"🎓 *Latest Udemy Course Offers*",
 			`📄 Page: ${page}`,

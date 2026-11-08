@@ -318,7 +318,7 @@ const socket = async () => {
 
 
 	// Clear interval and cleanup on socket close
-	sock.ws.on("close", () => {
+	sock.ws?.on("close", () => {
 		if (statsInterval) {
 			clearInterval(statsInterval);
 			statsInterval = null;

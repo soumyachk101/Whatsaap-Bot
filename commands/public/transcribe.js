@@ -115,13 +115,13 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 		await sendMessageWTyping(from, { text: reply }, { quoted: msg });
 	} catch (err) {
 		console.error("transcribe error:", err.response?.data || err.message);
-		const msg =
+		const errorText =
 			err.response?.status === 401
 				? "❌ Invalid GROQ_API_KEY. Bot owner needs to fix this."
 				: err.response?.status === 429
 				? "❌ Rate limit hit. Try again in a minute."
 				: "❌ Transcription failed. Please try again.";
-		sendMessageWTyping(from, { text: msg }, { quoted: msg });
+		sendMessageWTyping(from, { text: errorText }, { quoted: msg });
 	}
 };
 

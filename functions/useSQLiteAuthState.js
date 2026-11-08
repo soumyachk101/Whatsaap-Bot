@@ -90,6 +90,9 @@ const useSQLiteAuthState = async () => {
 							}
 						} catch (err) {
 							console.error("[AuthState bulk get error]", err.message);
+							for (const id of missingIds) {
+								data[id] = null;
+							}
 						}
 					}
 
