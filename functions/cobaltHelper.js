@@ -501,7 +501,7 @@ const YOUTUBE_PLAYER_CLIENTS = ["android", "web", "ios", "tv", "mediaconnect", "
 /**
  * Build yt-dlp args for a specific YouTube player client or platform.
  */
-function buildYtDlpArgsForClient(url, outputDir, audioOnly, playerClient, cookiePath = null, extraArgs = []) {
+function buildYtDlpArgsForClient(url, outputDir, audioOnly, playerClient, cookiePath = undefined, extraArgs = []) {
 	const ext = audioOnly ? ".mp3" : ".mp4";
 	const tempFile = outputDir
 		? path.join(outputDir, `ytdlp_${Date.now()}_${crypto.randomUUID().split("-")[0]}${ext}`)
@@ -517,7 +517,9 @@ function buildYtDlpArgsForClient(url, outputDir, audioOnly, playerClient, cookie
 		? ["--extractor-args", `youtube:player_client=${playerClient}`]
 		: [];
 
-	const activeCookiePath = cookiePath || (isYouTube ? getYouTubeCookieFilePath() : (isInstagram ? getInstagramCookieFilePath() : null));
+	const activeCookiePath = cookiePath !== undefined
+		? cookiePath
+		: (isYouTube ? getYouTubeCookieFilePath() : (isInstagram ? getInstagramCookieFilePath() : null));
 
 	// Make a temporary isolated copy of the cookie file so yt-dlp's writeback does not corrupt the master cookie file
 	let isolatedCookiePath = null;
@@ -634,22 +636,16 @@ export const downloadWithYtDlp = async (url, outputDir = null, audioOnly = false
 		if (cookiePath) {
 			configsToTry.push(
 				{ client: "mweb", cookies: cookiePath },
-				{ client: "default", cookies: cookiePath },
-				{ client: "tv", cookies: cookiePath },
 				{ client: "ios", cookies: cookiePath },
-				{ client: "mweb", cookies: null },
-				{ client: "android", cookies: null },
 				{ client: "tv", cookies: null },
-				{ client: "ios", cookies: null }
+				{ client: "mweb", cookies: null }
 			);
 		} else {
 			configsToTry.push(
 				{ client: "mweb", cookies: null },
-				{ client: "android", cookies: null },
 				{ client: "tv", cookies: null },
 				{ client: "ios", cookies: null },
-				{ client: "web", cookies: null },
-				{ client: "mediaconnect", cookies: null }
+				{ client: "android", cookies: null }
 			);
 		}
 	} else {
@@ -1654,6 +1650,7 @@ export const downloadViaCobalt = async (url, outputDir = null, audioOnly = false
 
 	let lastError = null;
 	const ytBin = ytDlpPath || findBinary("yt-dlp");
+	let ytDlpAlreadyTried = false;
 
 	// ── 0. YouTube → yt-dlp FIRST ──────────────────────────────────────────────
 	// Cobalt aggressively returns bot_check for YouTube even with cookies.
@@ -1661,6 +1658,7 @@ export const downloadViaCobalt = async (url, outputDir = null, audioOnly = false
 	// PO-token support, so it succeeds where Cobalt fails.
 	const isYouTube = /(?:youtube\.com|youtu\.be)/i.test(url);
 	if (isYouTube && ytBin) {
+		ytDlpAlreadyTried = true;
 		try {
 			console.log(`[MediaDL] YouTube detected → trying yt-dlp first (bypasses Cobalt bot_check)...`);
 			return await downloadWithYtDlp(url, outputDir, audioOnly, signal);
@@ -1775,7 +1773,7 @@ export const downloadViaCobalt = async (url, outputDir = null, audioOnly = false
 	}
 
 	// 4. Fallback: yt-dlp binary (dynamic check)
-	if (ytBin) {
+	if (ytBin && !ytDlpAlreadyTried) {
 		try {
 			console.log(`[MediaDL] Fallback: trying yt-dlp binary (${ytBin})...`);
 			return await downloadWithYtDlp(url, outputDir, audioOnly, signal);

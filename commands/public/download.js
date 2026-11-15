@@ -238,6 +238,9 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 			);
 		} catch (dlErr) {
 			if (isAudioOnly) {
+				if (dlErr?.code === "cancelled" || (msgInfoObj?.signal?.aborted && /cancel/i.test(dlErr.message))) {
+					throw dlErr;
+				}
 				console.log(`[Universal DL] Audio download failed (${dlErr.message}), trying SoundCloud search fallback...`);
 				let searchFallbackTerm = inputQuery;
 				if (targetUrl && (targetUrl.includes("youtube.com") || targetUrl.includes("youtu.be"))) {

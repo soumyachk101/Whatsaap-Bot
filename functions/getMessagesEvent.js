@@ -624,8 +624,8 @@ const getCommand = async (sock, msg, cache) => {
 		}
 
 		const MEDIA_COMMANDS = new Set([
-			"song", "play", "mp3", "mp4", "video", "yt", "yta", "ytv", "vs",
-			"download", "dl", "d", "fb", "facebook", "fbdl", "insta", "i",
+			"song", "play", "mp3", "audio", "mp4", "video", "yt", "yta", "ytv", "vs",
+			"download", "dl", "ytdl", "ytmp3", "ytmp4", "d", "fb", "facebook", "fbdl", "insta", "i",
 			"twitter", "tw", "x", "pin", "gen", "gen2", "genimg", "genimg2",
 			"imagen", "flashgen", "image", "toimg", "sticker", "s", "attp",
 			"textsticker", "ts", "transcribe", "tr2", "voice2text", "tts",
@@ -633,7 +633,7 @@ const getCommand = async (sock, msg, cache) => {
 		]);
 
 		const isMediaCmd = MEDIA_COMMANDS.has(command);
-		const initialReaction = (command === "song" || command === "play" || command === "mp3" || command === "yta") ? "🎵" : "👀";
+		const initialReaction = (command === "song" || command === "play" || command === "mp3" || command === "audio" || command === "yta" || command === "ytmp3") ? "🎵" : "👀";
 
 		if (command != "") {
 			sock.sendMessage(from, { react: { text: initialReaction, key: msg.key } }, { useCachedGroupMetadata: true }).catch(err => console.error("[React Error]", err));
@@ -665,7 +665,7 @@ const getCommand = async (sock, msg, cache) => {
 				const t1 = Date.now();
 				console.log(`[PROFILE] Command '${command}' (${label}) took ${t1 - t0}ms`);
 				// Success reaction
-				const successReaction = (command === "song" || command === "play" || command === "mp3" || command === "yta") ? "🎶" : "✅";
+				const successReaction = (command === "song" || command === "play" || command === "mp3" || command === "audio" || command === "yta" || command === "ytmp3") ? "🎶" : "✅";
 				sock.sendMessage(from, { react: { text: successReaction, key: msg.key } }, { useCachedGroupMetadata: true }).catch(() => {});
 				return result;
 			} catch (err) {
