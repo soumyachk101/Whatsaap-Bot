@@ -2,7 +2,7 @@ import fs from "fs";
 import path from "path";
 import yts from "yt-search";
 import { downloadViaCobalt, downloadWithYtDlp, CobaltDownloadError, isSafeUrl, sanitizeYtDlpError } from "../../../functions/cobaltHelper.js";
-import { createProgressNotifier } from "../../functions/progressNotifier.js";
+import { createProgressNotifier } from "../../../functions/progressNotifier.js";
 import memoryManager from "../../../functions/memoryUtils.js";
 import downloadQueue from "../../../functions/downloadQueue.js";
 
