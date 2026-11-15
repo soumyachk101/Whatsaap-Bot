@@ -24,10 +24,8 @@ let startPromise = null;
 export async function isEngineHealthy(timeoutMs = 1500) {
 	return new Promise((resolve) => {
 		const req = http.get(LOCAL_URL, { timeout: timeoutMs }, (res) => {
-			// 200 = healthy; also treat 4xx as "engine is up but rejecting the request"
-			// (e.g. rate-limited, auth required) — the engine is running either way.
 			if (res.statusCode < 500) {
-				res.resume(); // drain
+				res.resume();
 				resolve(res.statusCode === 200 || res.statusCode === 429 || res.statusCode === 401 || res.statusCode === 403);
 			} else {
 				res.resume();
@@ -65,6 +63,35 @@ function parseNetscapeToHeader(content) {
 }
 
 /**
+ * Normalise a raw YouTube cookie string (Netscape / JSON array / "k=v; k=v")
+ * into a single "; "-joined cookie HEADER string for Cobalt's cookies.json.
+ * Mirrors the formats the yt-dlp path understands (getYouTubeCookieFilePath).
+ */
+function normalizeYouTubeCookieToHeader(raw) {
+	const s = String(raw || "").trim();
+	if (!s) return "";
+	// JSON array of cookie objects → Netscape lines → header
+	if (s.startsWith("[") && s.endsWith("]")) {
+		try {
+			const arr = JSON.parse(s);
+			if (Array.isArray(arr) && arr.length > 0) {
+				const lines = arr.map((c) => {
+					const domain = c.domain || ".youtube.com";
+					const flag = domain.startsWith(".") ? "TRUE" : "FALSE";
+					const p = c.path || "/";
+					const secure = c.secure ? "TRUE" : "FALSE";
+					const expiry = Math.floor(c.expirationDate || Date.now() / 1000 + 86400 * 365);
+					return `${domain}\t${flag}\t${p}\t${secure}\t${expiry}\t${c.name}\t${c.value}`;
+				});
+				return parseNetscapeToHeader(lines.join("\n"));
+			}
+		} catch (_) {}
+	}
+	// Netscape file or "k=v; k=v" — parseNetscapeToHeader handles both.
+	return parseNetscapeToHeader(s);
+}
+
+/**
  * Builds cookie data from environment variables or text files for Cobalt.
  */
 function buildCookiesData() {
@@ -73,7 +100,8 @@ function buildCookiesData() {
 	// Instagram cookie
 	const igCookie = (process.env.INSTAGRAM_COOKIE || "").trim();
 	if (igCookie) {
-		cookies.instagram = [parseNetscapeToHeader(igCookie)];
+		const igHeader = parseNetscapeToHeader(igCookie);
+		if (igHeader) cookies.instagram = [igHeader];
 	} else {
 		const igCandidate = path.resolve(__dirname, "../instagram-cookies.txt");
 		if (fs.existsSync(igCandidate)) {
@@ -87,11 +115,26 @@ function buildCookiesData() {
 		}
 	}
 
-	// Check explicit env var or existing cookies.json
-	const ytCookie = (process.env.COBALT_YOUTUBE_COOKIE || "").trim();
-	if (ytCookie) {
-		cookies.youtube = [parseNetscapeToHeader(ytCookie)];
+	// YouTube cookie — resolve with the SAME fallback chain the yt-dlp path
+	// uses, so the engine never runs anonymously while yt-dlp has cookies
+	// (the root-cause #3 mismatch).
+	//   1. COBALT_YOUTUBE_COOKIE (engine-specific override, highest priority)
+	//   2. YOUTUBE_COOKIE        (the yt-dlp path's env source — the fix)
+	//   3. ./youtube-cookies.txt (shared file)
+	//   4. existing cookies.json (regenerated last resort)
+	const ytOverride = (process.env.COBALT_YOUTUBE_COOKIE || "").trim();
+	if (ytOverride) {
+		const header = normalizeYouTubeCookieToHeader(ytOverride);
+		if (header) cookies.youtube = [header];
 	} else {
+		const ytEnv = (process.env.YOUTUBE_COOKIE || "").trim();
+		if (ytEnv) {
+			const header = normalizeYouTubeCookieToHeader(ytEnv);
+			if (header) cookies.youtube = [header];
+		}
+	}
+
+	if (!cookies.youtube) {
 		const ytCandidate = path.resolve(__dirname, "../youtube-cookies.txt");
 		if (fs.existsSync(ytCandidate)) {
 			try {
@@ -102,20 +145,20 @@ function buildCookiesData() {
 				}
 			} catch (_) {}
 		}
-
-		if (!cookies.youtube) {
-			const existingTarget = path.join(API_DIR, "cookies.json");
-			if (fs.existsSync(existingTarget)) {
-				try {
-					const existing = JSON.parse(fs.readFileSync(existingTarget, "utf8"));
-					if (Array.isArray(existing.youtube) && existing.youtube.length > 0) {
-						cookies.youtube = existing.youtube;
-					}
-				} catch (_) {}
-			}
-		}
-		if (!cookies.youtube) cookies.youtube = [];
 	}
+
+	if (!cookies.youtube) {
+		const existingTarget = path.join(API_DIR, "cookies.json");
+		if (fs.existsSync(existingTarget)) {
+			try {
+				const existing = JSON.parse(fs.readFileSync(existingTarget, "utf8"));
+				if (Array.isArray(existing.youtube) && existing.youtube.length > 0) {
+					cookies.youtube = existing.youtube;
+				}
+			} catch (_) {}
+		}
+	}
+	if (!cookies.youtube) cookies.youtube = [];
 
 	return cookies;
 }
@@ -141,6 +184,9 @@ export async function ensureEngineRunning(maxWaitMs = 15000) {
 
 	// 1. Fast check if already running and responding
 	if (await isEngineHealthy(1200)) {
+		// Sync cookies even when the engine is already healthy so the running
+		// process picks up fresh cookies without a restart.
+		syncCookieFile();
 		return LOCAL_URL;
 	}
 

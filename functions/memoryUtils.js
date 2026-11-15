@@ -21,6 +21,12 @@ class MemoryManager {
 		this.maxTempFileAge = 15 * 60 * 1000; // Only GC files older than 15 minutes
 		this.downloadStatus = new Map();
 		this.orphanThreshold = 3 * 60 * 1000;
+		// A "downloading"/"ready" file is exempt from GC while it could still
+		// be a live download. Beyond this age it is assumed orphaned (crash,
+		// process restart, abandoned job) and becomes reclaimable. Must exceed
+		// the largest download budget (executionTimeoutMs ≈ 420s default).
+		this.maxActiveFileAge = 30 * 60 * 1000;
+		this.tempDir = path.join(__dirname, "..", "temp");
 
 		// Auto cleanup every 3 minutes (increased frequency)
 		this.cleanupInterval = setInterval(() => {
@@ -32,27 +38,47 @@ class MemoryManager {
 			this.checkMemoryUsage();
 		}, 30000);
 
-		// Cleanup orphan temp files older than 1 hour on startup
-		setTimeout(() => {
-			const tempDir = path.join(__dirname, "..", "temp");
-			if (!fs.existsSync(tempDir)) return;
-			try {
-				const files = fs.readdirSync(tempDir);
-				const now = Date.now();
-				let cleaned = 0;
-				for (const file of files) {
-					const filePath = path.join(tempDir, file);
-					try {
-						const stats = fs.statSync(filePath);
-						if (now - stats.mtimeMs > 3600000) {
-							fs.unlinkSync(filePath);
-							cleaned++;
-						}
-					} catch (err) { /* skip individual errors */ }
-				}
-				if (cleaned > 0) console.log(`[MemoryManager] Cleaned ${cleaned} orphan temp files on startup`);
-			} catch (err) { /* skip */ }
-		}, 5000);
+		// Cleanup orphan temp files older than 1 hour on startup. This is a
+		// repeatable sweep (not a one-time pass) so it can also run after a
+		// crash/restart to reclaim files a killed process never unlinked.
+		setTimeout(() => this.sweepOrphanTempFiles(), 5000);
+	}
+
+	/**
+	 * The temp directory this manager owns (used by the startup/crash sweep
+	 * and by tests).
+	 * @returns {string}
+	 */
+	tempDirForSweep() {
+		return this.tempDir;
+	}
+
+	/**
+	 * Repeatable sweep of the temp dir: delete untracked files older than the
+	 * startup threshold. Runs on boot AND can be re-run after a crash/restart
+	 * to reclaim files a killed process never unlinked (the confirmed
+	 * `temp_1792325289073_1af131ac.mp3` leak class). Idempotent.
+	 * @returns {number} how many files were removed
+	 */
+	sweepOrphanTempFiles() {
+		const tempDir = this.tempDirForSweep();
+		if (!fs.existsSync(tempDir)) return 0;
+		let cleaned = 0;
+		try {
+			for (const file of fs.readdirSync(tempDir)) {
+				if (file === ".gitkeep" || file === ".gitignore") continue;
+				const filePath = path.join(tempDir, file);
+				try {
+					const stats = fs.statSync(filePath);
+					if (Date.now() - stats.mtimeMs > 3600000) {
+						fs.unlinkSync(filePath);
+						cleaned++;
+					}
+				} catch { /* skip individual errors */ }
+			}
+			if (cleaned > 0) console.log(`[MemoryManager] Startup sweep cleaned ${cleaned} orphan temp file(s)`);
+		} catch { /* skip */ }
+		return cleaned;
 	}
 
 	/**
@@ -238,8 +264,13 @@ class MemoryManager {
 			const downloadState = this.downloadStatus.get(filePath);
 			const age = now - registeredAt;
 
-			// Skip files that are actively downloading or already ready-to-send
-			if (!force && (downloadState === "downloading" || downloadState === "ready")) {
+			// Skip files that are actively downloading or already ready-to-send,
+			// BUT only while they are still plausibly live. A "downloading" or
+			// "ready" file older than maxActiveFileAge is an orphan (crash,
+			// restart, abandoned job) and must be reclaimable — otherwise a
+			// killed download leaks its file forever.
+			const isActive = downloadState === "downloading" || downloadState === "ready";
+			if (!force && isActive && age < this.maxActiveFileAge) {
 				continue;
 			}
 
@@ -306,6 +337,13 @@ class MemoryManager {
 		}
 
 		this.performGarbageCollection(true);
+	}
+
+	/**
+	 * Alias used by tests and graceful-shutdown handlers.
+	 */
+	dispose() {
+		this.destroy();
 	}
 }
 

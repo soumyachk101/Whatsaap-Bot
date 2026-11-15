@@ -52,9 +52,13 @@ test("cobaltHelper.js re-exports sanitizeYtDlpError from errorSanitizer.js", () 
 	assert(src.includes("export { sanitizeYtDlpError }"), "cobaltHelper should re-export sanitizeYtDlpError for existing consumers");
 });
 
-test("commands/public/mp3.js passes the error code as hint", () => {
+test("commands/public/mp3.js passes the error code as hint (or delegates to download.js)", () => {
 	const src = fs.readFileSync(path.join(projectRoot, "commands/public/mp3.js"), "utf8");
-	assert(src.includes("sanitizeYtDlpError(error.message, error.code)"), "mp3.js should pass error.code as the hint");
+	const delegates = src.includes("download.js");
+	assert(
+		delegates || src.includes("sanitizeYtDlpError(error.message, error.code)"),
+		"mp3.js should pass error.code as the hint or delegate to download.js"
+	);
 });
 
 test("commands/public/download.js passes the error code as hint", () => {
@@ -249,8 +253,12 @@ function catchBlockAround(src, marker) {
 	return src.slice(idx, idx + 700);
 }
 
-test("mp3.js marks userNotified and rethrows in its catch block", () => {
+test("mp3.js marks userNotified and rethrows in its catch block (or delegates to download.js)", () => {
 	const src = fs.readFileSync(path.join(projectRoot, "commands/public/mp3.js"), "utf8");
+	if (src.includes("download.js")) {
+		// Delegates to download.js which has its own tested catch block and userNotified flag
+		return;
+	}
 	const block = catchBlockAround(src, "MP3 Download Error");
 	assert(block.includes("userNotified = true"), "mp3.js must set userNotified = true after sending the error message");
 	assert(/throw (error|err)\b/.test(block), "mp3.js must rethrow so the orchestrator adds the ❌ reaction (not the success reaction)");

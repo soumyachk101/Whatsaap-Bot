@@ -14,6 +14,15 @@ public/app
 .env.local
 .env.*
 
+# ── Live session cookies — never bake into image layers ──────────────────────
+# These are gitignored but NOT .env; without this rule `COPY . .` embeds the
+# live Google/Instagram cookie jars into every image layer (and any registry
+# copy permanently retains them).
+cookies.txt
+youtube-cookies.txt
+instagram-cookies.txt
+cookie.json
+
 # ── Logs ──────────────────────────────────────────────────────────────────────
 logs
 *.log

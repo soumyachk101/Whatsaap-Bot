@@ -18,12 +18,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     unzip \
     && rm -rf /var/lib/apt/lists/*
 
+# NOTE: yt-dlp is unpinned ("latest") on purpose — YouTube player-protocol /
+# bot-check changes (EJS challenges, client rotations) break stale binaries,
+# and this image's download ladder depends on current extractor behaviour.
+# Rebuild periodically (or pin a known-good release and rebuild on demand).
 RUN wget -q https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
     -O /usr/local/bin/yt-dlp && chmod a+rx /usr/local/bin/yt-dlp
-
-ENV YTDL_EXTRACTOR_ARGS="youtube:player_client=default,web"
-# Set environment variables to skip binary downloads during npm install
-ENV YOUTUBE_DL_SKIP_DOWNLOAD=true
 
 WORKDIR /app
 

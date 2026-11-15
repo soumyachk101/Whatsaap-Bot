@@ -1,53 +1,87 @@
-class MessageQueue {
-	constructor() {
-		this.queues = new Map(); // Per-chat queues
-		this.processing = new Map(); // Track processing status
-		this.messageDelay = 0; // Immediate dispatch (0ms delay)
-		this.groupMessageDelay = 0;
-		this.maxConcurrent = 25; // Global concurrent send limit
-		this.totalActiveSends = 0;
-		this.activeSendsByChat = new Map(); // Per-chat active send tracking
-		this.perChatMax = 5; // Max concurrent sends per chat
-		this.batchSize = 10; // Batch processing
-		this.groupBatchDelay = 0;
+// functions/messageQueue.js
+// Per-chat FIFO send queue with concurrency caps, send budgets, and
+// cancel/duplicate-delivery safety.
+//
+// Backward-compatible API:
+//   messageQueue.enqueue(chatId, sendFunction, priority) → Promise<result|rejects>
+//   messageQueue.clearQueue(chatId)  → number (how many pending sends rejected)
+//   messageQueue.getStats()
+//
+// Regression fixes:
+//  - A send that exceeds its budget rejects the CALLER with a coded error
+//    (send_timeout); the late send's promise is then ignored, so a user never
+//    sees a duplicate delivery after being told their message timed out.
+//  - clearQueue() rejects every pending (not-yet-started) send with
+//    code "queue_cleared" instead of silently dropping it.
+//  - Per-chat and global concurrency are tracked and reported.
 
-		this.cleanupInterval = setInterval(() => {
-			this.cleanupEmptyQueues();
-		}, 300000);
+const DEFAULTS = {
+	maxConcurrent: 25,
+	perChatMax: 5,
+	mediaTimeoutMs: 120000, // priority >= 2 (media sends)
+	textTimeoutMs: 35000, // priority < 2 (text/status)
+	cleanupIntervalMs: 300000,
+};
+
+class SendTimeoutError extends Error {
+	constructor(ms) {
+		super(`Message send timeout (${Math.round(ms / 1000)}s)`);
+		this.name = "SendTimeoutError";
+		this.code = "send_timeout";
+	}
+}
+
+class QueueClearedError extends Error {
+	constructor() {
+		super("Message send queue was cleared");
+		this.name = "QueueClearedError";
+		this.code = "queue_cleared";
+	}
+}
+
+class MessageQueue {
+	constructor(options = {}) {
+		this.queues = new Map(); // chatId → array of entries
+		this.processing = new Map();
+		this.maxConcurrent = Number.isFinite(options.maxConcurrent) ? options.maxConcurrent : DEFAULTS.maxConcurrent;
+		this.perChatMax = Number.isFinite(options.perChatMax) ? options.perChatMax : DEFAULTS.perChatMax;
+		this.mediaTimeoutMs = Number.isFinite(options.mediaTimeoutMs) ? options.mediaTimeoutMs : DEFAULTS.mediaTimeoutMs;
+		this.textTimeoutMs = Number.isFinite(options.textTimeoutMs) ? options.textTimeoutMs : DEFAULTS.textTimeoutMs;
+		this.totalActiveSends = 0;
+		this.activeSendsByChat = new Map();
+		// Chats that hold pending sends but could not start them because the
+		// GLOBAL cap was full. When a slot frees we wake one of these —
+		// without this, a chat blocked only by the global cap is never
+		// re-pumped (lost-wakeup → permanent stall under load).
+		this.waitingChats = new Set();
+
+		this.cleanupInterval = setInterval(() => this.cleanupEmptyQueues(), DEFAULTS.cleanupIntervalMs);
+		this.cleanupInterval.unref?.();
 	}
 
 	cleanupEmptyQueues() {
-		let cleaned = 0;
 		for (const [chatId, queue] of this.queues.entries()) {
-			if (queue.length === 0) {
-				this.queues.delete(chatId);
-				cleaned++;
-			}
+			if (queue.length === 0) this.queues.delete(chatId);
 		}
 		for (const [chatId, status] of this.processing.entries()) {
-			if (!status && !this.queues.has(chatId)) {
-				this.processing.delete(chatId);
-				cleaned++;
-			}
+			if (!status && !this.queues.has(chatId)) this.processing.delete(chatId);
 		}
 	}
 
-	async enqueue(chatId, sendFunction, priority = 1) {
-		if (!this.queues.has(chatId)) {
-			this.queues.set(chatId, []);
-		}
+	_budgetFor(priority) {
+		return priority >= 2 ? this.mediaTimeoutMs : this.textTimeoutMs;
+	}
+
+	/**
+	 * Enqueue a send. Resolves with the send's return value, or rejects with a
+	 * coded error (send_timeout | queue_cleared | the send's own error).
+	 */
+	enqueue(chatId, sendFunction, priority = 1) {
+		if (!this.queues.has(chatId)) this.queues.set(chatId, []);
+		const queue = this.queues.get(chatId);
 
 		return new Promise((resolve, reject) => {
-			const queue = this.queues.get(chatId);
-			queue.push({
-				sendFunction,
-				priority,
-				timestamp: Date.now(),
-				resolve,
-				reject
-			});
-
-			queue.sort((a, b) => a.priority - b.priority);
+			queue.push({ sendFunction, priority, timestamp: Date.now(), resolve, reject, settled: false });
 			this.processQueue(chatId);
 		});
 	}
@@ -56,6 +90,7 @@ class MessageQueue {
 		const queue = this.queues.get(chatId);
 		if (!queue || queue.length === 0) return;
 
+		let dispatched = 0;
 		while (
 			queue.length > 0 &&
 			(this.activeSendsByChat.get(chatId) || 0) < this.perChatMax &&
@@ -63,30 +98,82 @@ class MessageQueue {
 		) {
 			const message = queue.shift();
 			if (!message) break;
-
-			this.totalActiveSends++;
-			this.activeSendsByChat.set(chatId, (this.activeSendsByChat.get(chatId) || 0) + 1);
-
-			(async () => {
-				try {
-					const sendTimeoutMs = message.priority >= 2 ? 120000 : 35000;
-					const sendPromise = message.sendFunction();
-					const timeoutPromise = new Promise((_, reject) =>
-						setTimeout(() => reject(new Error(`Message send timeout (${sendTimeoutMs / 1000}s)`)), sendTimeoutMs)
-					);
-					const result = await Promise.race([sendPromise, timeoutPromise]);
-					message.resolve(result);
-				} catch (err) {
-					console.error(`Queue send error for ${chatId}:`, err.message);
-					message.reject(err);
-				} finally {
-					this.totalActiveSends--;
-					const current = this.activeSendsByChat.get(chatId) || 0;
-					this.activeSendsByChat.set(chatId, Math.max(0, current - 1));
-					this.processQueue(chatId);
-				}
-			})();
+			this._dispatch(chatId, message);
+			dispatched++;
 		}
+		if (dispatched === 0 && queue.length > 0) {
+			// Nothing in flight for this chat and no slot to start one:
+			// register it so a freed global slot re-pumps it later.
+			this.waitingChats.add(chatId);
+		} else {
+			this.waitingChats.delete(chatId);
+		}
+	}
+
+	_dispatch(chatId, message) {
+		if (message.settled) return; // cleared while still in flight
+		this.totalActiveSends++;
+		this.activeSendsByChat.set(chatId, (this.activeSendsByChat.get(chatId) || 0) + 1);
+
+		const budget = this._budgetFor(message.priority);
+		const sendPromise = message.sendFunction();
+
+		// Exactly one of these three settles the caller:
+		//  - the send succeeds  → resolve with its value
+		//  - the send fails     → reject with a normalised coded error
+		//  - the budget elapses → reject with send_timeout; the late real send,
+		//    when it finally lands, sees message.settled=true and is ignored,
+		//    so a user is never told "timed out" AND gets a late duplicate.
+		const finish = (type, value) => {
+			if (message.settled) return;
+			message.settled = true;
+			clearTimeout(timer);
+			if (type === "ok") message.resolve(value);
+			else message.reject(value);
+			this.totalActiveSends = Math.max(0, this.totalActiveSends - 1);
+			this.activeSendsByChat.set(chatId, Math.max(0, (this.activeSendsByChat.get(chatId) || 0) - 1));
+			this.processQueue(chatId);
+			// A freed global slot may unblock a different chat: wake the
+			// oldest waiting chat so freed capacity propagates cross-chat.
+			if (this.waitingChats.size > 0) {
+				const next = this.waitingChats.values().next().value;
+				this.waitingChats.delete(next);
+				this.processQueue(next);
+			}
+		};
+
+		let timer = setTimeout(() => finish("err", new SendTimeoutError(budget)), budget);
+		timer.unref?.();
+
+		sendPromise.then(
+			(result) => finish("ok", result),
+			(err) => {
+				const normalized = new Error(err?.message || "Message send failed");
+				normalized.code = err?.code || "send_failed";
+				normalized.cause = err;
+				finish("err", normalized);
+			}
+		);
+	}
+
+	/**
+	 * Reject every PENDING (queued, not yet started) send for a chat.
+	 * In-flight sends are left alone.
+	 * @returns {number} how many pending sends were cleared
+	 */
+	clearQueue(chatId) {
+		const queue = this.queues.get(chatId);
+		if (!queue) return 0;
+		let cleared = 0;
+		for (const message of queue) {
+			message.settled = true;
+			message.reject(new QueueClearedError());
+			cleared++;
+		}
+		queue.length = 0;
+		this.queues.delete(chatId);
+		this.waitingChats.delete(chatId);
+		return cleared;
 	}
 
 	getStats() {
@@ -94,25 +181,30 @@ class MessageQueue {
 			totalQueued: 0,
 			queuesByChat: {},
 			totalActiveSends: this.totalActiveSends,
+			waitingChats: this.waitingChats.size,
 			activeSendsByChat: {},
 		};
-
 		for (const [chatId, queue] of this.queues.entries()) {
 			stats.totalQueued += queue.length;
 			stats.queuesByChat[chatId] = queue.length;
 			stats.activeSendsByChat[chatId] = this.activeSendsByChat.get(chatId) || 0;
 		}
-
 		return stats;
 	}
 
-	clearQueue(chatId) {
-		if (this.queues.has(chatId)) {
-			this.queues.get(chatId).length = 0;
-		}
+	/**
+	 * Stop the cleanup interval and clear all pending work. Call on shutdown.
+	 */
+	dispose() {
+		clearInterval(this.cleanupInterval);
+		for (const chatId of [...this.queues.keys()]) this.clearQueue(chatId);
+		this.queues.clear();
+		this.processing.clear();
 	}
 }
 
+// Default singleton: existing callers use `messageQueue.enqueue(...)` etc.
 const messageQueue = new MessageQueue();
 
+export { MessageQueue };
 export default messageQueue;

@@ -9,6 +9,9 @@ import { lookup } from "dns";
 import snapsave from "snapsave-downloader";
 import memoryManager from "./memoryUtils.js";
 import instanceHealth from "./instanceHealth.js";
+import { classifyYtDlpError, backoffDelayMs, nextYtDlpStep } from "./ytdlpErrors.js";
+import { resolvePoTokenOptions } from "./poTokenProvider.js";
+import { safeAxiosGet } from "./safeStream.js";
 import ffmpegStatic from "ffmpeg-static";
 import cobaltEngineManager from "./cobaltEngineManager.js";
 
@@ -75,6 +78,14 @@ const SSRF_BLOCKED_RANGES = [
 	{ name: "link-local", start: "169.254.0.0", end: "169.254.255.255" },
 ];
 
+// ── SSRF: hardened pure guard (functions/ssrfGuard.js) ──────────────────────
+// Handles decimal / octal / hex IP literals, IPv6 ranges, localhost suffixes,
+// and treats a failed / empty DNS lookup as UNSAFE. The legacy helpers below
+// now defer their real work to it so every call site gets the same coverage.
+import { isBlockedIp, isSafeUrl as isSafeUrlGuard, followSafeRedirects } from "./ssrfGuard.js";
+
+export { isBlockedIp, isSafeUrlGuard, followSafeRedirects };
+
 const isPrivateIp = (ip) => {
 	const parts = ip.split(".").map(Number);
 	if (parts.length !== 4 || parts.some((p) => isNaN(p) || p < 0 || p > 255)) return false;
@@ -90,6 +101,52 @@ const isPrivateIp = (ip) => {
 	return SSRF_BLOCKED_RANGES.some((r) => ipNum >= toNum(r) && ipNum <= toNumEnd(r));
 };
 
+/**
+ * Re-validate every redirect hop of a download/tunnel URL BEFORE the media
+ * client connects to it. Closes the second-order SSRF gap: a public host that
+ * 302-redirects to 127.0.0.1 or 169.254.169.125 is rejected here.
+ *
+ * EXEMPTION: the bot's OWN local Cobalt engine (LOCAL_COBALT_PORT, default
+ * 9000) is trusted — its tunnel/stream responses legitimately point back at
+ * 127.0.0.1, and blocking it would break the primary download path.
+ *
+ * @param {string} url - the URL about to be streamed.
+ * @returns {Promise<string>} the safe final URL to fetch.
+ * @throws {Error} code "ssrf_blocked" when a hop points at an internal target.
+ */
+const safeMediaUrl = async (url) => {
+	// The bot's own local engine is a trusted first-party host.
+	const localPort = process.env.LOCAL_COBALT_PORT || "9000";
+	const localBase = `http://127.0.0.1:${localPort}`;
+	const parsed = new URL(url);
+	if (parsed.hostname === "127.0.0.1" && parsed.port === localPort) {
+		return url;
+	}
+	const { url: finalUrl } = await followSafeRedirects(url);
+	return finalUrl;
+};
+
+/**
+ * Fetch a media URL with pinned DNS + validated redirects (finding #1/#2/#4).
+ *
+ * - The starting URL's host and every redirect hop are validated against
+ *   their public IP set BEFORE connecting, and the connect is pinned to that
+ *   set (rebinding-resistant).
+ * - The bot's own local Cobalt engine (127.0.0.1:LOCAL_COBALT_PORT) is a
+ *   trusted first-party host, so it is never blocked.
+ * - An unvalidated / private / cloud-metadata redirect target FAILS CLOSED
+ *   with a coded `ssrf_blocked` error instead of being silently followed.
+ *
+ * @param {string} url - the media/tunnel URL to stream.
+ * @param {object} [cfg] - axios request config (responseType, signal, …).
+ * @returns {Promise<import("axios").AxiosResponse>}
+ */
+const fetchMediaPinned = (url, cfg = {}) => {
+	// Trust the local engine host only; everything else must prove public.
+	// `trusted` entries are compared against the URL hostname (no port).
+	return safeAxiosGet(url, cfg, { trusted: ["127.0.0.1"] });
+};
+
 const isPrivateHostname = async (hostname) => {
 	// Direct IP check
 	if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)) {
@@ -98,7 +155,9 @@ const isPrivateHostname = async (hostname) => {
 	// DNS resolve + check
 	return new Promise((resolve) => {
 		lookup(hostname, { all: true }, (err, addresses) => {
-			if (err) return resolve(false);
+			// A failed lookup must be treated as UNSAFE (cannot prove public).
+			if (err) return resolve(true);
+			if (!addresses || addresses.length === 0) return resolve(true);
 			if (addresses.some((a) => isPrivateIp(a.address))) return resolve(true);
 			resolve(false);
 		});
@@ -109,15 +168,15 @@ const isSafeUrl = async (url) => {
 	try {
 		const parsed = new URL(url);
 		if (!["http:", "https:"].includes(parsed.protocol)) return false;
-		if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") return false;
-		if (parsed.hostname.startsWith("127.")) return false;
-		if (parsed.hostname === "::1") return false;
-		// Resolve hostname and check for private IPs
-		return !(await isPrivateHostname(parsed.hostname));
+		// Delegate the real work to the hardened guard (IP literals, IPv6,
+		// localhost suffixes, DNS-failure = unsafe).
+		return await isSafeUrlGuard(url);
 	} catch {
 		return false;
 	}
 };
+
+export { safeMediaUrl };
 
 /**
  * Validate that a URL is a safe HTTP/HTTPS link
@@ -442,7 +501,7 @@ const YOUTUBE_PLAYER_CLIENTS = ["android", "web", "ios", "tv", "mediaconnect", "
 /**
  * Build yt-dlp args for a specific YouTube player client or platform.
  */
-function buildYtDlpArgsForClient(url, outputDir, audioOnly, playerClient, cookiePath = null) {
+function buildYtDlpArgsForClient(url, outputDir, audioOnly, playerClient, cookiePath = null, extraArgs = []) {
 	const ext = audioOnly ? ".mp3" : ".mp4";
 	const tempFile = outputDir
 		? path.join(outputDir, `ytdlp_${Date.now()}_${crypto.randomUUID().split("-")[0]}${ext}`)
@@ -462,17 +521,39 @@ function buildYtDlpArgsForClient(url, outputDir, audioOnly, playerClient, cookie
 
 	// Make a temporary isolated copy of the cookie file so yt-dlp's writeback does not corrupt the master cookie file
 	let isolatedCookiePath = null;
+	const tempCookieBase = path.join(
+		process.env.TEMP_DIR || "/tmp",
+		`ytdlp_cookie_${Date.now()}_${crypto.randomUUID().slice(0, 8)}.txt`
+	);
 	if (activeCookiePath && fs.existsSync(activeCookiePath)) {
 		try {
-			isolatedCookiePath = path.join(
-				process.env.TEMP_DIR || "/tmp",
-				`ytdlp_cookie_${Date.now()}_${crypto.randomUUID().slice(0, 8)}.txt`
-			);
+			isolatedCookiePath = tempCookieBase;
 			fs.copyFileSync(activeCookiePath, isolatedCookiePath);
 			// Ensure the temp file is writable so yt-dlp does not throw PermissionError on save_cookies
 			try { fs.chmodSync(isolatedCookiePath, 0o600); } catch {}
 		} catch {
 			isolatedCookiePath = activeCookiePath;
+		}
+	} else if (!isolatedCookiePath && isInstagram && igCookie) {
+		// No cookie FILE resolved but a cookie VALUE exists in the env var.
+		// Materialise it to a 0600 Netscape file and use --cookies, instead of
+		// putting the raw cookie on the command line (visible via `ps`).
+		try {
+			isolatedCookiePath = tempCookieBase;
+			const isNetscape = igCookie.includes("# Netscape") || igCookie.includes("\t");
+			const body = isNetscape
+				? igCookie
+				: `# Netscape HTTP Cookie File\n${igCookie.split(";").map((s) => s.trim()).filter(Boolean).map((pair) => {
+					const eq = pair.indexOf("=");
+					const name = pair.slice(0, eq).trim();
+					const val = pair.slice(eq + 1).trim();
+					const expiry = Math.floor(Date.now() / 1000 + 86400 * 365);
+					return `.instagram.com\tTRUE\t/\tFALSE\t${expiry}\t${name}\t${val}`;
+				}).join("\n")}\n`;
+			fs.writeFileSync(isolatedCookiePath, body, "utf8");
+			try { fs.chmodSync(isolatedCookiePath, 0o600); } catch {}
+		} catch {
+			isolatedCookiePath = null; // fall back to no cookies on failure
 		}
 	}
 
@@ -502,8 +583,8 @@ function buildYtDlpArgsForClient(url, outputDir, audioOnly, playerClient, cookie
 			"--concurrent-fragments",
 			"1",
 			...clientArgs,
+			...extraArgs,
 			...cookieArgs,
-			...(!isolatedCookiePath && isInstagram && igCookie ? ["--add-header", `Cookie: ${igCookie}`] : []),
 			...(ffmpegPath ? ["--ffmpeg-location", ffmpegPath] : []),
 			"--max-filesize",
 			"200M",
@@ -525,6 +606,28 @@ export const downloadWithYtDlp = async (url, outputDir = null, audioOnly = false
 	const cookiePath = isYouTube
 		? getYouTubeCookieFilePath()
 		: (isInstagram ? getInstagramCookieFilePath() : null);
+
+	// PO-token provider (bgutil-compatible PTP). OFF by default: when the
+	// operator has not explicitly enabled it, this is a pure no-op (no args,
+	// no network). When enabled + healthy, we add `--plugin-dirs` so yt-dlp
+	// loads the PTP package and fetches live tokens at extract time. A
+	// provider that is down degrades back to the normal cookie/client ladder.
+	let poArgs = [];
+	if (isYouTube) {
+		try {
+			const po = await resolvePoTokenOptions();
+			poArgs = po.args || [];
+			if (po.enabled) {
+				console.log(`[yt-dlp] PO-token provider active (${po.args.join(" ")}).`);
+			} else if (process.env.PO_TOKEN_PROVIDER_ENABLED && !po.healthy) {
+				console.warn(`[yt-dlp] PO-token provider disabled (unhealthy or misconfigured); falling back to the cookie/client ladder.`);
+			}
+		} catch (e) {
+			// Never let PTP wiring break a download.
+			console.warn(`[yt-dlp] PO-token setup failed (${e.message}); continuing without it.`);
+			poArgs = [];
+		}
+	}
 
 	const configsToTry = [];
 	if (isYouTube) {
@@ -576,46 +679,71 @@ export const downloadWithYtDlp = async (url, outputDir = null, audioOnly = false
 	].filter(Boolean);
 	env.PATH = pathList.join(path.delimiter);
 
+	// Budgets: extraction (player API, challenges) and media transfer are now
+	// SEPARATE so a 60+ second video download is no longer killed by a 45s cap
+	// that also covered the extraction. Env-overridable, sized conservatively
+	// for a 200MB file on a typical VPS uplink. DOWNLOAD_TIMEOUT_SECONDS was
+	// advertised in .env.example but had no consumer; it now sets the overall
+	// execution budget when YTDLP_EXECUTION_TIMEOUT_MS is not set.
+	const extractTimeoutMs = Number(process.env.YTDLP_EXTRACT_TIMEOUT_MS) || 120000;
+	const downloadTimeoutMs = Number(process.env.YTDLP_DOWNLOAD_TIMEOUT_MS) || 300000;
+	const executionTimeoutMs =
+		Number(process.env.YTDLP_EXECUTION_TIMEOUT_MS) ||
+		(Number(process.env.DOWNLOAD_TIMEOUT_SECONDS) > 0
+			? Number(process.env.DOWNLOAD_TIMEOUT_SECONDS) * 1000
+			: Math.max(extractTimeoutMs + downloadTimeoutMs, 600000));
+	const maxAttemptsPerConfig = Number(process.env.YOUTUBE_MAX_RETRIES) || 2;
+	const retryBaseMs = Number(process.env.YOUTUBE_RETRY_DELAY) || 2000;
+
+	const runYtDlpAttempt = (bin, args, timeoutMs) =>
+		new Promise((resolve, reject) => {
+			const opts = {
+				timeout: timeoutMs,
+				env,
+				maxBuffer: 4 * 1024 * 1024, // verbose EJS/JSON failures overflow the 1MB default
+				killSignal: "SIGKILL",
+			};
+			if (signal) opts.signal = signal;
+			const child = execFile(bin, args, opts, (err, stdout, stderr) => {
+				if (err) {
+					// A killed-on-timeout child dies before it can write to stderr,
+					// so an empty stderr + non-zero exit is classified as a timeout.
+					const msg = stderr ? stderr.trim() : err.message;
+					return reject(Object.assign(new Error(msg || "yt-dlp timed out"), {
+						classified: msg.length > 0 ? null : "network_timeout",
+					}));
+				}
+				resolve();
+			});
+			if (signal) {
+				signal.addEventListener(
+					"abort",
+					() => {
+						try { child.kill("SIGKILL"); } catch {}
+						reject(Object.assign(new Error("Download cancelled"), { classified: "cancelled" }));
+					},
+					{ once: true }
+				);
+			}
+		});
+
 	let lastErr;
-	let firstYtDlpError = null;
+	let firstBlockedErr = null;
 
 	for (const config of configsToTry) {
+		if (signal?.aborted) break;
 		const client = config.client;
 		const activeCookies = config.cookies;
-		const { args, tempFile, isolatedCookiePath } = buildYtDlpArgsForClient(url, outputDir, audioOnly, client, activeCookies);
+		const { args, tempFile, isolatedCookiePath } = buildYtDlpArgsForClient(url, outputDir, audioOnly, client, activeCookies, poArgs);
 		const clientLabel = isYouTube
 			? ` (client=${client}, cookies=${Boolean(activeCookies)})`
 			: (isInstagram ? ` (instagram, cookies=${Boolean(activeCookies)})` : "");
 
 		try {
-			for (let attempt = 1; attempt <= 2; attempt++) {
+			for (let attempt = 1; attempt <= maxAttemptsPerConfig; attempt++) {
 				try {
-					console.log(`[yt-dlp] Trying${clientLabel} attempt ${attempt}...`);
-					await new Promise((resolve, reject) => {
-						const opts = { timeout: 45000, env };
-						if (signal) opts.signal = signal;
-						const child = execFile(ytDlpPath || findBinary("yt-dlp") || "yt-dlp", args, opts, (err, stdout, stderr) => {
-							if (err) {
-								const msg = stderr ? stderr.trim() : err.message;
-								// If this is a 429/bot detection error, log it and let the next client try
-								if (msg.includes("429") || msg.includes("bot") || msg.includes("Sign in")) {
-									return reject(new Error(`BLOCKED: ${msg}`));
-								}
-								return reject(new Error(msg));
-							}
-							resolve();
-						});
-						if (signal) {
-							signal.addEventListener(
-								"abort",
-								() => {
-									child.kill("SIGTERM");
-									reject(new Error("Download cancelled"));
-								},
-								{ once: true }
-							);
-						}
-					});
+					console.log(`[yt-dlp] Trying${clientLabel} attempt ${attempt}/${maxAttemptsPerConfig}...`);
+					await runYtDlpAttempt(ytDlpPath || findBinary("yt-dlp") || "yt-dlp", args, executionTimeoutMs);
 
 					const resolvedFile = resolveDownloadedFile(tempFile);
 					if (resolvedFile && fs.existsSync(resolvedFile) && fs.statSync(resolvedFile).size > 0) {
@@ -626,31 +754,75 @@ export const downloadWithYtDlp = async (url, outputDir = null, audioOnly = false
 							return [comp];
 						}
 					}
-					lastErr = new Error("yt-dlp produced an empty file");
+					// An empty result after a nominally-successful exit is transient.
+					lastErr = Object.assign(new Error("yt-dlp produced an empty file"), { code: "extraction_failed" });
 				} catch (err) {
 					lastErr = err;
-					// Preserve the first BLOCKED error so it can be surfaced if all fallbacks fail
-					if (err.message.startsWith("BLOCKED:") && !firstYtDlpError) {
-						firstYtDlpError = err;
+
+					// Classify the failure; structured codes drive the retry policy.
+					// A structured .code (e.g. media_transcode_failed,
+					// no_audio_stream) wins over re-classifying the text:
+					// those codes already encode the failure, and policies
+					// like no_audio_stream must STOP the ladder, not rotate.
+					const code = err.code || err.classified || classifyYtDlpError(err.message, { aborted: signal?.aborted });
+					if (code === "cancelled") {
+						if (fs.existsSync(tempFile)) memoryManager.safeUnlink(tempFile);
+						throw Object.assign(new Error("Download cancelled"), { code: "cancelled" });
+					}
+					// Preserve the first meaningful failure so it can be surfaced
+					// if every config fails — but rotate-class failures get priority
+					// context: a bot-check 403 is more actionable than a later
+					// cookieless extraction glitch.
+					if (!firstBlockedErr || code === "bot_check" || code === "http_403") {
+						firstBlockedErr = Object.assign(new Error(err.message), { code });
 					}
 					if (fs.existsSync(tempFile)) memoryManager.safeUnlink(tempFile);
-					// If client is hard blocked or cookie failed, skip duplicate attempt and move to next config
-					if (err.message.startsWith("BLOCKED:") || /cookie/i.test(err.message)) {
-						console.warn(`[yt-dlp] Config failed (${err.message.slice(0, 80)}...), trying next config...`);
-						break;
+
+					const step = nextYtDlpStep(code, attempt, { maxAttempts: maxAttemptsPerConfig });
+					if (step === "stop") {
+						// Permanent failure (deleted/private/age-gate/invalid URL):
+						// rotating clients or retrying is pointless, surface now.
+						console.warn(`[yt-dlp] Permanent failure (${code}); stopping.`);
+						throw Object.assign(new Error(err.message || code), { code });
 					}
-					if (attempt < 2) {
-						await new Promise((r) => setTimeout(r, 2000));
+					if (step === "rotate") {
+						console.warn(`[yt-dlp] ${code} on client=${client || "default"}; trying next config...`);
+						break; // to the next config
 					}
+					// "retry": transient — exponential backoff with jitter.
+					if (attempt < maxAttemptsPerConfig) {
+						const delay = backoffDelayMs(attempt, { baseMs: retryBaseMs, capMs: 30000, jitter: 0.5 });
+						console.warn(`[yt-dlp] Transient failure (${code}); backing off ${delay}ms...`);
+						try {
+							await new Promise((resolve, reject) => {
+								const t = setTimeout(resolve, delay);
+								if (signal) signal.addEventListener("abort", () => {
+									clearTimeout(t);
+									reject(Object.assign(new Error("Download cancelled"), { code: "cancelled" }));
+								}, { once: true });
+							});
+						} catch {
+							throw Object.assign(new Error("Download cancelled"), { code: "cancelled" });
+						}
+						continue; // to the next attempt of the same config
+					}
+					break; // retry budget spent → next config
 				}
 			}
 		} finally {
+			// Clean up the per-attempt isolated cookie copy whether we succeeded,
+			// rotated, or aborted — matches the pre-existing writeback-safety guard.
 			if (isolatedCookiePath && isolatedCookiePath !== activeCookies && fs.existsSync(isolatedCookiePath)) {
 				try { fs.unlinkSync(isolatedCookiePath); } catch {}
 			}
 		}
 	}
-	throw firstYtDlpError || lastErr || new Error("yt-dlp failed");
+
+	// Structured throw: carries .code so errorSanitizer's HINTS can key on it.
+	const finalCode = firstBlockedErr?.code || lastErr?.code || "extraction_failed";
+	const thrown = new Error(firstBlockedErr?.message || lastErr?.message || "yt-dlp failed");
+	thrown.code = finalCode;
+	throw thrown;
 };
 
 /**
@@ -660,6 +832,13 @@ export const downloadWithYtDlp = async (url, outputDir = null, audioOnly = false
  */
 export async function ensureWhatsAppCompatibleMedia(filePath, audioOnly = false) {
 	if (!filePath || !fs.existsSync(filePath)) return filePath;
+	if (!ffmpegAvailable) {
+		// No ffmpeg at all: transcoding is impossible. Pass the original file
+		// through (documented) rather than failing every download — it may
+		// still be playable as-is, and the download itself succeeded.
+		console.warn(`[MediaFix] ffmpeg not available; skipping WhatsApp compatibility pass for ${filePath}`);
+		return filePath;
+	}
 	try {
 		const stats = await fs.promises.stat(filePath);
 		if (stats.size === 0) return filePath;
@@ -720,7 +899,9 @@ export async function ensureWhatsAppCompatibleMedia(filePath, audioOnly = false)
 				memoryManager.markFileStatus(fixedFile, "ready");
 				return fixedFile;
 			}
-			return filePath;
+			const txErr = new Error("Transcode produced no output (audio extraction failed)");
+			txErr.code = "media_transcode_failed";
+			throw txErr;
 		}
 
 		// 2. Video files
@@ -766,6 +947,9 @@ export async function ensureWhatsAppCompatibleMedia(filePath, audioOnly = false)
 				memoryManager.markFileStatus(fixedFile, "ready");
 				return fixedFile;
 			}
+			const videoTxErr = new Error("Transcode produced no output (video compatibility pass failed)");
+			videoTxErr.code = "media_transcode_failed";
+			throw videoTxErr;
 		} else if (audioStream) {
 			// 3. Audio files
 			const isMp3 = audioStream.codec_name === "mp3";
@@ -795,8 +979,20 @@ export async function ensureWhatsAppCompatibleMedia(filePath, audioOnly = false)
 				memoryManager.markFileStatus(fixedFile, "ready");
 				return fixedFile;
 			}
+			const audioTxErr = new Error("Transcode produced no output (audio conversion failed)");
+			audioTxErr.code = "media_transcode_failed";
+			throw audioTxErr;
 		}
 	} catch (err) {
+		// A coded media error is a DEFINITIVE failure of the compatibility
+		// pass (e.g. "no audio stream", "transcode produced no output") —
+		// surface it so the user gets a meaningful message instead of a
+		// cryptic Baileys upload failure later (finding #8). Everything else
+		// (probe skipped, unexpected) still degrades to the original file.
+		if (err && err.code && (err.code === "media_transcode_failed" || err.code === "no_audio_stream")) {
+			console.warn(`[MediaFix] Compatibility pass failed (${err.code}): ${err.message}`);
+			throw err;
+		}
 		console.warn(`[MediaFix] Transcoding skipped or failed: ${err.message}`);
 	}
 
@@ -1039,7 +1235,7 @@ export const downloadInstagramMedia = async (url, outputDir = null, audioOnly = 
 					memoryManager.markFileStatus(tempFile, "downloading");
 					const fileStream = fs.createWriteStream(tempFile);
 					try {
-						const dlRes = await axios.get(thumbUrl, {
+						const dlRes = await fetchMediaPinned(thumbUrl, {
 							responseType: "stream",
 							timeout: 30000,
 							signal: signal,
@@ -1063,9 +1259,16 @@ export const downloadInstagramMedia = async (url, outputDir = null, audioOnly = 
 
 	const finalFiles = [];
 	for (const f of downloadedFiles) {
-		const comp = await ensureWhatsAppCompatibleMedia(f, audioOnly);
-		if (comp && fs.existsSync(comp) && fs.statSync(comp).size > 0) {
-			finalFiles.push(comp);
+		try {
+			const comp = await ensureWhatsAppCompatibleMedia(f, audioOnly);
+			if (comp && fs.existsSync(comp) && fs.statSync(comp).size > 0) {
+				finalFiles.push(comp);
+			}
+		} catch (compErr) {
+			// One slide's compatibility pass failing must not sink the whole
+			// carousel — skip it and keep the rest (finding #8).
+			console.warn(`[Instagram DL] Skipping ${f}: ${compErr.code || ""} ${compErr.message}`);
+			if (fs.existsSync(f)) memoryManager.safeUnlink(f);
 		}
 	}
 
@@ -1186,7 +1389,11 @@ const downloadFromCobaltData = async (data, url, outputDir, audioOnly, signal, o
 		let downloadedBytes = 0;
 
 		try {
-			const downloadReq = await axios.get(itemUrl, {
+			// Pinned-DNS + redirect-validated stream (findings #1/#2/#4): every
+			// hop is validated against a public IP set before connecting, and an
+			// unvalidated / private / metadata target fails closed. The local
+			// engine host is trusted so the primary path still works.
+			const downloadReq = await fetchMediaPinned(itemUrl, {
 				responseType: "stream",
 				timeout: 90000,
 				signal: streamController.signal,
@@ -1241,9 +1448,15 @@ const downloadFromCobaltData = async (data, url, outputDir, audioOnly, signal, o
 
 	const finalFiles = [];
 	for (const f of downloadedFiles) {
-		const comp = await ensureWhatsAppCompatibleMedia(f, audioOnly);
-		if (comp && fs.existsSync(comp) && fs.statSync(comp).size > 0) {
-			finalFiles.push(comp);
+		try {
+			const comp = await ensureWhatsAppCompatibleMedia(f, audioOnly);
+			if (comp && fs.existsSync(comp) && fs.statSync(comp).size > 0) {
+				finalFiles.push(comp);
+			}
+		} catch (compErr) {
+			// One item's compatibility pass failing must not sink the rest (finding #8).
+			console.warn(`[Cobalt] Skipping ${f}: ${compErr.code || ""} ${compErr.message}`);
+			if (fs.existsSync(f)) memoryManager.safeUnlink(f);
 		}
 	}
 	return finalFiles;
@@ -1367,8 +1580,8 @@ export const downloadTwitterMedia = async (url, outputDir = null, audioOnly = fa
 			const tempFile = path.join(outDir, `twitter_${tweetId}_${i}${ext}`);
 			memoryManager.markFileStatus(tempFile, "downloading");
 
-			console.log(`[TwitterDL] Downloading video variant (bitrate: ${bestVariant.bitrate}): ${bestVariant.url}`);
-			const streamRes = await axios.get(bestVariant.url, { responseType: "stream", timeout: 60000, signal });
+			console.log(`[TwitterDL] Downloading video variant (bitrate: ${bestVariant.bitrate})...`);
+			const streamRes = await fetchMediaPinned(bestVariant.url, { responseType: "stream", timeout: 60000, signal });
 			const writer = fs.createWriteStream(tempFile);
 			await pipeline(streamRes.data, writer);
 
@@ -1387,8 +1600,8 @@ export const downloadTwitterMedia = async (url, outputDir = null, audioOnly = fa
 			const tempFile = path.join(outDir, `twitter_${tweetId}_${i}.jpg`);
 			memoryManager.markFileStatus(tempFile, "downloading");
 
-			console.log(`[TwitterDL] Downloading photo: ${photoUrl}`);
-			const streamRes = await axios.get(photoUrl, { responseType: "stream", timeout: 30000, signal });
+			console.log(`[TwitterDL] Downloading photo...`);
+			const streamRes = await fetchMediaPinned(photoUrl, { responseType: "stream", timeout: 30000, signal });
 			const writer = fs.createWriteStream(tempFile);
 			await pipeline(streamRes.data, writer);
 
@@ -1408,9 +1621,15 @@ export const downloadTwitterMedia = async (url, outputDir = null, audioOnly = fa
 
 	const finalFiles = [];
 	for (const f of downloadedFiles) {
-		const comp = await ensureWhatsAppCompatibleMedia(f, audioOnly);
-		if (comp && fs.existsSync(comp) && fs.statSync(comp).size > 0) {
-			finalFiles.push(comp);
+		try {
+			const comp = await ensureWhatsAppCompatibleMedia(f, audioOnly);
+			if (comp && fs.existsSync(comp) && fs.statSync(comp).size > 0) {
+				finalFiles.push(comp);
+			}
+		} catch (compErr) {
+			// One item's compatibility pass failing must not sink the rest (finding #8).
+			console.warn(`[TwitterDL] Skipping ${f}: ${compErr.code || ""} ${compErr.message}`);
+			if (fs.existsSync(f)) memoryManager.safeUnlink(f);
 		}
 	}
 
@@ -1511,11 +1730,11 @@ export const downloadViaCobalt = async (url, outputDir = null, audioOnly = false
 				}
 			} else if (res.data?.status === "error") {
 				const errCode = res.data.error?.code || "unknown_error";
-				console.warn(`[MediaDL] Cobalt endpoint (${endpoint}) returned error: ${errCode}`);
+				console.warn(`[MediaDL] Cobalt endpoint (${endpoint}) returned error: ${errCode}`, JSON.stringify(res.data).slice(0, 500));
 				lastError = new CobaltDownloadError(errCode, `Cobalt error: ${errCode}`);
 			}
 		} catch (endpointErr) {
-			console.warn(`[MediaDL] Cobalt endpoint (${endpoint}) failed: ${endpointErr.response?.data?.error?.code || endpointErr.message}`);
+			console.warn(`[MediaDL] Cobalt endpoint (${endpoint}) failed: ${endpointErr.response?.data?.error?.code || endpointErr.message}`, endpointErr.response?.data ? JSON.stringify(endpointErr.response.data).slice(0, 500) : "");
 			lastError = endpointErr;
 		}
 	}

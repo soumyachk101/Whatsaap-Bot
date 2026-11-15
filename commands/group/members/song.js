@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import yts from "yt-search";
 import { downloadViaCobalt, downloadWithYtDlp, CobaltDownloadError, isSafeUrl, sanitizeYtDlpError } from "../../../functions/cobaltHelper.js";
+import { createProgressNotifier } from "../../functions/progressNotifier.js";
 import memoryManager from "../../../functions/memoryUtils.js";
 import downloadQueue from "../../../functions/downloadQueue.js";
 
@@ -94,13 +95,14 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 	console.log("Song request query:", songQuery);
 
 	let acquired = false;
+	let acquiredJob = null;
 	let downloadedPaths = [];
 	let fileDown = null;
+	// Per-sender scoping: in a group, each member gets their own queue quota
+	// so one user can't monopolize the whole group's slots (finding #6).
+	const ownerKey = msgInfoObj?.senderPnJid || msgInfoObj?.senderJid || from;
 
 	try {
-		await downloadQueue.acquire(from);
-		acquired = true;
-
 		let URL = "";
 		let title = "Audio Track";
 		let durationText = "";
@@ -121,7 +123,6 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 				URL = videoInfo.url;
 				title = videoInfo.title || songQuery;
 				durationText = videoInfo.timestamp ? ` (${videoInfo.timestamp})` : "";
-				// SSRF: validate search-result URL
 				if (!(await isSafeUrl(URL))) {
 					return sendMessageWTyping(from, { text: `❌ Unsafe URL found for: *${songQuery}*. Try another.` }, { quoted: msg });
 				}
@@ -131,10 +132,43 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 			}
 		}
 
+		// Acquire queue AFTER URL is resolved so duplicate detection uses the
+		// stable URL (not the raw query) — matches download.js exactly.
+		const queueRes = await downloadQueue.acquire(from, URL, ownerKey);
+		acquired = true;
+		acquiredJob = queueRes.jobId;
+
+		// Progress feedback: announce only if still running after 20s.
+		let lastProgressText = "";
+		const progress = createProgressNotifier({
+			send: (text) => {
+				if (text === lastProgressText) return;
+				lastProgressText = text;
+				return sendMessageWTyping(from, { text }, { quoted: msg }).catch(() => {});
+			},
+			intervalMs: 20000,
+			maxUpdates: 2,
+			delayUntilMs: 20000,
+		});
+
 		try {
-			downloadedPaths = await downloadViaCobalt(URL, null, true);
+			downloadedPaths = await downloadViaCobalt(
+				URL,
+				null,
+				true,
+				msgInfoObj?.signal || null,
+				() => {
+					downloadQueue.heartbeat(from, acquiredJob);
+					progress.tick();
+				}
+			);
 		} catch (dlErr) {
 			console.log(`[Song] Primary YouTube download failed (${dlErr.message}), trying SoundCloud search fallback...`);
+			// An abort (watchdog) surfaces as a cancelled error — do NOT run the
+			// SoundCloud fallback or send a stale error; just propagate.
+			if (dlErr?.code === "cancelled" || (msgInfoObj?.signal?.aborted && /cancel/i.test(dlErr.message))) {
+				throw dlErr;
+			}
 			let searchFallbackTerm = songQuery;
 			if (isDirectUrl && (URL.includes("youtube.com") || URL.includes("youtu.be"))) {
 				try {
@@ -149,7 +183,12 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 			}
 			if (searchFallbackTerm) {
 				try {
-					downloadedPaths = await downloadWithYtDlp(`scsearch1:${searchFallbackTerm}`, null, true);
+					downloadedPaths = await downloadWithYtDlp(
+						`scsearch1:${searchFallbackTerm}`,
+						null,
+						true,
+						msgInfoObj?.signal || null
+					);
 				} catch (scErr) {
 					console.warn(`[Song] SoundCloud search fallback failed: ${scErr.message}`);
 					throw dlErr;
@@ -270,6 +309,12 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 		}
 	} catch (err) {
 		console.error("Song download error:", err.message);
+		// On watchdog abort the runHandler wrapper already sends the
+		// "Command Timeout" message and sets userNotified — sending a second
+		// "cancelled" line here would double-notify the user.
+		if (err.code === "cancelled" || err.userNotified === true) {
+			throw err;
+		}
 		const clean = sanitizeYtDlpError(err.message, err.code);
 		const userMsg = clean.startsWith("❌") ? clean : `❌ ${clean}`;
 		await sendMessageWTyping(from, { text: userMsg }, { quoted: msg });
@@ -294,7 +339,7 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 			}, 30000);
 		}
 		if (acquired) {
-			downloadQueue.release();
+			downloadQueue.release(acquiredJob);
 		}
 	}
 };

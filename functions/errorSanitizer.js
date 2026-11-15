@@ -22,6 +22,38 @@ const HINTS = {
 	twitter_token_failed: "Unable to download media from Twitter/X.",
 	twitter_api_error: "Unable to download media from Twitter/X.",
 	twitter_download_failed: "Unable to download media from Twitter/X.",
+
+	// Structured codes the yt-dlp retry pipeline throws (functions/ytdlpErrors.js):
+	private_restricted: "This content is private or restricted.",
+	age_restricted: "This content is private or restricted.",
+	video_unavailable: "This video is unavailable to the downloader — it may be private or age-restricted.",
+	live_stream: "Live streams cannot be downloaded as a file.",
+	bot_check: "This download is blocked by a bot check. Please try again later, or update the YouTube cookies.",
+	cookie_invalid: "The YouTube cookies are invalid or expired. Please update the YouTube cookies.",
+	auth_required: "This video needs a sign-in. Please update the YouTube cookies.",
+	http_429: "Service is busy. Please try again in a moment.",
+	http_403: "This download is blocked by a bot check. Please try again later, or update the YouTube cookies.",
+	network_timeout: "The download timed out. Please try again in a moment.",
+	extraction_failed: "Unable to download. Please check the link.",
+	cancelled: "Download was cancelled.",
+
+	// Media-processing codes (functions/cobaltHelper.js compatibility pass):
+	media_transcode_failed: "This media could not be converted for WhatsApp. Please try again.",
+
+	// Queue codes (functions/downloadQueue.js):
+	queue_full: "The download queue is full. Please try again in a moment.",
+	queue_timeout: "You are waiting too long in the download queue. Please try again.",
+	queue_duplicate: "A download for this link is already in progress. Wait for it to finish.",
+	queue_user_limit: "You have too many downloads in progress. Please wait for one to finish.",
+	queue_cancelled: "Download was cancelled.",
+
+	// Legacy / defensive codes thrown by the cobalt pipeline:
+	not_video: "This link does not point to a video.",
+	not_audio: "Audio stream is unavailable for this media.",
+	not_image: "This link does not point to an image.",
+	download_failed: "Unable to download. Please check the link.",
+	unknown_error: "Unable to download. Please check the link.",
+	validation_error: "Unable to download. Please check the link.",
 };
 
 /**

@@ -6,6 +6,7 @@ import memoryManager from "../../functions/memoryUtils.js";
 import { downloadViaCobalt, downloadWithYtDlp, CobaltDownloadError, isSafeUrl, sanitizeYtDlpError } from "../../functions/cobaltHelper.js";
 import { isValidVideoFile } from "../../functions/fileUtils.js";
 import downloadQueue from "../../functions/downloadQueue.js";
+import { createProgressNotifier } from "../../functions/progressNotifier.js";
 
 const isValidHttpUrl = (url) => {
 	try {
@@ -200,13 +201,41 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 	}
 
 	let acquired = false;
+	let acquiredJob = null;
 	let downloadedPaths = [];
+	// Per-SENDER scoping: in a group, each member gets their own queue quota
+	// so one user can't monopolize the whole group's slots (finding #6).
+	const ownerKey = msgInfoObj?.senderPnJid || msgInfoObj?.senderJid || from;
 	try {
-		await downloadQueue.acquire(from);
+		const res = await downloadQueue.acquire(from, targetUrl, ownerKey);
 		acquired = true;
+		acquiredJob = res.jobId;
 
+		// Progress feedback: announce only if the download is still running
+		// after 20s (fast ones stay silent). One short status line, max 2,
+		// so a slow VPS download stops feeling like a 240s black hole.
+		let lastProgressText = "";
+		const progress = createProgressNotifier({
+			send: (text) => {
+				if (text === lastProgressText) return; // don't repeat the same line
+				lastProgressText = text;
+				return sendMessageWTyping(from, { text }, { quoted: msg }).catch(() => {});
+			},
+			intervalMs: 20000,
+			maxUpdates: 2,
+			delayUntilMs: 20000,
+		});
 		try {
-			downloadedPaths = await downloadViaCobalt(targetUrl, null, isAudioOnly, msgInfoObj?.signal || null, () => downloadQueue.heartbeat(from));
+			downloadedPaths = await downloadViaCobalt(
+				targetUrl,
+				null,
+				isAudioOnly,
+				msgInfoObj?.signal || null,
+				() => {
+					downloadQueue.heartbeat(from, acquiredJob);
+					progress.tick();
+				}
+			);
 		} catch (dlErr) {
 			if (isAudioOnly) {
 				console.log(`[Universal DL] Audio download failed (${dlErr.message}), trying SoundCloud search fallback...`);
@@ -385,7 +414,7 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 		throw err;
 	} finally {
 		if (acquired) {
-			downloadQueue.release();
+			downloadQueue.release(acquiredJob);
 		}
 		if (downloadedPaths && downloadedPaths.length > 0) {
 			setTimeout(() => {
@@ -420,7 +449,7 @@ export default () => ({
 		"tiktok",
 		"tt",
 	],
-	desc: "Universal downloader (Short commands: #dl | #d | #v)",
+	desc: "Universal downloader — videos, audio/MP3, and all major platforms (Short: #dl | #d | #v)",
 	usage: "dl | d | v | download <url or search>",
 	handler,
 });

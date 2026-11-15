@@ -8,8 +8,41 @@ import { getLogs, getRecentActivities, getActivityOverview, getCommandsRun, logS
 import { groupMetadataCache } from "../functions/getSocket.js";
 import mdClient from "../sqlite.js";
 import QRCode from "qrcode";
+import { isAdminPassword, adminPasswordConfigured } from "../functions/adminAuth.js";
 
 const router = Router();
+
+// ── Brute-force throttle for public auth/pairing endpoints ────────────────
+// Unauthenticated /api/pair and /api/login were wide open — an attacker could
+// hammer the WhatsApp pairing code or guess the admin password without limit.
+//
+// Uses the BOUNDED sliding-window limiter so that:
+//  - each real client IP has its own quota (behind a proxy the client IP,
+//    resolved by `trust proxy` in index.js — not the shared proxy IP), and
+//  - the store's key count is capped, so a flood of spoofed/rotating IPs
+//    cannot grow it without bound (memory DoS) or wedge legitimate users.
+import { makeSlidingWindowLimiter } from "../functions/slidingWindowLimiter.js";
+
+const authThrottle = makeSlidingWindowLimiter({
+	max: Number(process.env.AUTH_MAX_ATTEMPTS) || 10, // attempts per window
+	windowMs: Number(process.env.AUTH_WINDOW_MS) || 60 * 1000,
+	maxKeys: 5000, // bounded key count
+});
+
+// Returns { throttled, retryAfterMs } — a single consume that both records
+// and enforces (no separate isThrottled/record pair that can desync).
+const consumeAuthSlot = (ip) => {
+	const r = authThrottle.consume(ip);
+	return r.allowed ? { throttled: false, retryAfterMs: 0 } : { throttled: true, retryAfterMs: r.retryAfterMs };
+};
+const clientIp = (req) => req.ip || req.socket?.remoteAddress || "unknown";
+
+// Back-compat helpers (any other caller can still use the old names).
+const isAuthThrottled = (ip) => consumeAuthSlot(ip).throttled;
+const recordAuthAttempt = (ip) => {
+	// A dedicated "record only" is not needed now (consume does both), but
+	// keep the export stable for any importer.
+};
 
 // ── Auth middleware ────────────────────────────────────────────────────────────
 export function requireAdmin(req, res, next) {
@@ -47,6 +80,13 @@ router.get(["/health", "/api/health"], (req, res) => {
 
 // ── Public pairing code endpoint (no auth — used by index.ejs for initial setup) ───────────
 router.post("/api/pair", async (req, res) => {
+	const ip = clientIp(req);
+	const slot = consumeAuthSlot(ip);
+	if (slot.throttled) {
+		res.set("Retry-After", String(Math.ceil(slot.retryAfterMs / 1000)));
+		return res.status(429).json({ error: "Too many requests. Please wait a minute and try again." });
+	}
+
 	const { phoneNumber } = req.body;
 	if (!phoneNumber) return res.status(400).json({ error: "Phone number required." });
 
@@ -83,11 +123,21 @@ router.get(["/api/me", "/api/admin/me"], (req, res) => {
 });
 
 router.post(["/api/login", "/api/admin/login"], (req, res) => {
+	const ip = clientIp(req);
+	const slot = consumeAuthSlot(ip);
+	if (slot.throttled) {
+		res.set("Retry-After", String(Math.ceil(slot.retryAfterMs / 1000)));
+		return res.status(429).json({ error: "Too many login attempts. Please wait a minute and try again." });
+	}
 	const { password } = req.body;
-	const expectedPassword = process.env.ADMIN_PASSWORD || "admin123";
-	if (password === expectedPassword) {
+	// Fail-closed: no static default password. If ADMIN_PASSWORD is unset,
+	// login is impossible until the operator sets one.
+	if (isAdminPassword(password, process.env.ADMIN_PASSWORD)) {
 		req.session.isAdmin = true;
 		return res.json({ ok: true });
+	}
+	if (!adminPasswordConfigured(process.env.ADMIN_PASSWORD)) {
+		return res.status(503).json({ error: "Admin password is not configured. Set ADMIN_PASSWORD and restart." });
 	}
 	res.status(401).json({ error: "Incorrect password." });
 });
@@ -104,11 +154,20 @@ router.get("/admin/login", (req, res, next) => {
 });
 
 router.post("/admin/login", (req, res) => {
+	const ip = clientIp(req);
+	const slot = consumeAuthSlot(ip);
+	if (slot.throttled) {
+		res.set("Retry-After", String(Math.ceil(slot.retryAfterMs / 1000)));
+		return res.render("login", { error: "Too many login attempts. Please wait a minute and try again." });
+	}
 	const { password } = req.body;
-	const expectedPassword = process.env.ADMIN_PASSWORD || "admin123";
-	if (password === expectedPassword) {
+	// Fail-closed: no static default password (matches the /api/login route).
+	if (isAdminPassword(password, process.env.ADMIN_PASSWORD)) {
 		req.session.isAdmin = true;
 		return res.redirect("/admin");
+	}
+	if (!adminPasswordConfigured(process.env.ADMIN_PASSWORD)) {
+		return res.render("login", { error: "Admin password is not configured. Set ADMIN_PASSWORD and restart." });
 	}
 	res.render("login", { error: "Incorrect password." });
 });
