@@ -1637,7 +1637,15 @@ export const downloadTwitterMedia = async (url, outputDir = null, audioOnly = fa
 };
 
 /**
- * Download media via Cobalt Engine (Primary: Local cobalt-engine, Secondary: Dedicated Platform Extractor, Fallback: yt-dlp)
+ * Download media via Cobalt Engine.
+ *
+ * Priority order:
+ *   1. YouTube → yt-dlp FIRST (client rotation + cookies), because Cobalt
+ *      aggressively blocks YouTube with bot_check even with cookies.
+ *   2. Twitter/X → dedicated GraphQL downloader.
+ *   3. Local Cobalt engine, COBALT_API_URL, public fallback.
+ *   4. Instagram → dedicated downloader.
+ *   5. Everything else → yt-dlp binary as last resort.
  */
 export const downloadViaCobalt = async (url, outputDir = null, audioOnly = false, signal = null, onProgress = null) => {
 	if (!validateUrl(url) || !isValidHttpUrl(url)) {
@@ -1645,9 +1653,24 @@ export const downloadViaCobalt = async (url, outputDir = null, audioOnly = false
 	}
 
 	let lastError = null;
+	const ytBin = ytDlpPath || findBinary("yt-dlp");
 
-	// Check for platform-specific downloaders first where Cobalt is known to have limitations:
-	// 1. Twitter / X dedicated downloader
+	// ── 0. YouTube → yt-dlp FIRST ──────────────────────────────────────────────
+	// Cobalt aggressively returns bot_check for YouTube even with cookies.
+	// yt-dlp has client rotation (mweb/android/tv/ios) + cookie isolation +
+	// PO-token support, so it succeeds where Cobalt fails.
+	const isYouTube = /(?:youtube\.com|youtu\.be)/i.test(url);
+	if (isYouTube && ytBin) {
+		try {
+			console.log(`[MediaDL] YouTube detected → trying yt-dlp first (bypasses Cobalt bot_check)...`);
+			return await downloadWithYtDlp(url, outputDir, audioOnly, signal);
+		} catch (ytErr) {
+			console.warn(`[MediaDL] yt-dlp YouTube attempt failed (${ytErr.message}); falling back to Cobalt...`);
+			lastError = ytErr;
+		}
+	}
+
+	// ── 1. Twitter / X dedicated downloader ────────────────────────────────────
 	const isTwitter = /(?:twitter|x)\.com/i.test(url);
 	if (isTwitter) {
 		try {
@@ -1752,7 +1775,6 @@ export const downloadViaCobalt = async (url, outputDir = null, audioOnly = false
 	}
 
 	// 4. Fallback: yt-dlp binary (dynamic check)
-	const ytBin = ytDlpPath || findBinary("yt-dlp");
 	if (ytBin) {
 		try {
 			console.log(`[MediaDL] Fallback: trying yt-dlp binary (${ytBin})...`);
