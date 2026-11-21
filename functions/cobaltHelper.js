@@ -14,6 +14,7 @@ import { resolvePoTokenOptions } from "./poTokenProvider.js";
 import { safeAxiosGet } from "./safeStream.js";
 import ffmpegStatic from "ffmpeg-static";
 import cobaltEngineManager from "./cobaltEngineManager.js";
+import { cobaltEndpointsForUrl, youtubeClientConfigs } from "./youtubeDownloadPlan.js";
 
 // Prepend standard system, homebrew, and deno paths to process.env.PATH
 const userHomeDir = process.env.HOME || "";
@@ -640,21 +641,7 @@ export const downloadWithYtDlp = async (url, outputDir = null, audioOnly = false
 
 	const configsToTry = [];
 	if (isYouTube) {
-		if (cookiePath) {
-			configsToTry.push(
-				{ client: "mweb", cookies: cookiePath },
-				{ client: "ios", cookies: cookiePath },
-				{ client: "tv", cookies: null },
-				{ client: "mweb", cookies: null }
-			);
-		} else {
-			configsToTry.push(
-				{ client: "mweb", cookies: null },
-				{ client: "tv", cookies: null },
-				{ client: "ios", cookies: null },
-				{ client: "android", cookies: null }
-			);
-		}
+		configsToTry.push(...youtubeClientConfigs(cookiePath));
 	} else {
 		configsToTry.push({ client: "", cookies: cookiePath });
 		if (cookiePath) {
@@ -1697,36 +1684,27 @@ export const downloadViaCobalt = async (url, outputDir = null, audioOnly = false
 	// 2. Build prioritized list of Cobalt endpoints:
 	// - Local Cobalt engine (docker or node on port 9000) — always first
 	// - Public fallback (last resort, no cookies available there)
-	const endpoints = [];
 	const localUrl = `http://127.0.0.1:${process.env.LOCAL_COBALT_PORT || "9000"}/`;
-	endpoints.push(localUrl);
+	const extraUrls = [];
 
 	try {
 		const mgrUrl = await cobaltEngineManager.ensureEngineRunning();
-		if (mgrUrl && !endpoints.includes(mgrUrl)) {
-			endpoints.push(mgrUrl);
-		}
+		if (mgrUrl) extraUrls.push(mgrUrl);
 	} catch (e) {
 		console.warn("[MediaDL] Local Cobalt manager check:", e.message);
 	}
 
 	// COBALT_API_URL (if set) — only if it differs from the local engine
 	const envApiUrl = (process.env.COBALT_API_URL || "").trim();
-	if (envApiUrl) {
-		const formatted = envApiUrl.endsWith("/") ? envApiUrl : `${envApiUrl}/`;
-		if (!endpoints.some((e) => e.replace(/\/+$/, "") === formatted.replace(/\/+$/, ""))) {
-			endpoints.push(formatted);
-		}
-	}
+	if (envApiUrl) extraUrls.push(envApiUrl);
 
-	const fallbackList = [
-		"https://cobaltapi.cjs.nz/",
-	];
-	for (const fb of fallbackList) {
-		if (!endpoints.some((e) => e.replace(/\/+$/, "") === fb.replace(/\/+$/, ""))) {
-			endpoints.push(fb);
-		}
-	}
+	// Public Cobalt has no YouTube cookie, so it only repeats the bot-check.
+	const endpoints = cobaltEndpointsForUrl({
+		isYouTube,
+		localUrl,
+		extraUrls,
+		publicFallbacks: ["https://cobaltapi.cjs.nz/"],
+	});
 
 	const apiKey = process.env.COBALT_API_KEY;
 

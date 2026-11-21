@@ -36,6 +36,7 @@ async function testAsync(name, fn) {
 	}
 }
 
+const { cobaltEndpointsForUrl } = await import(path.join(projectRoot, "functions/youtubeDownloadPlan.js"));
 const helperSrc = fs.readFileSync(path.join(projectRoot, "functions/cobaltHelper.js"), "utf8");
 const managerSrc = fs.readFileSync(path.join(projectRoot, "functions/cobaltEngineManager.js"), "utf8");
 const dockerfileSrc = fs.readFileSync(path.join(projectRoot, "Dockerfile"), "utf8");
@@ -46,12 +47,19 @@ test("Fix 1: Dockerfile installs ffprobe", () => {
 });
 
 // ── Fix 2: Endpoint priority — local first, public last ─────────────────────
-test("Fix 2: local endpoint pushed before env API URL", () => {
-	const localPush = helperSrc.indexOf('endpoints.push(localUrl)');
-	const envPush = helperSrc.indexOf('if (envApiUrl)');
-	assert(localPush !== -1, "local endpoint push not found");
-	assert(envPush !== -1, "env API URL push not found");
-	assert(localPush < envPush, "Local endpoint must be pushed before env COBALT_API_URL");
+test("Fix 2: local endpoint is before the env API URL", () => {
+	const urls = cobaltEndpointsForUrl({
+		isYouTube: false,
+		localUrl: "http://127.0.0.1:9000/",
+		extraUrls: ["https://env.example/"],
+		publicFallbacks: ["https://cobaltapi.cjs.nz/"],
+	});
+	assert.deepStrictEqual(urls, [
+		"http://127.0.0.1:9000/",
+		"https://env.example/",
+		"https://cobaltapi.cjs.nz/",
+	]);
+	assert(helperSrc.includes("cobaltEndpointsForUrl"), "download path does not use the endpoint planner");
 });
 
 // ── Fix 3: IG carousel thumbnail fallback ────────────────────────────────────

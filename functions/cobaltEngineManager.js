@@ -215,6 +215,15 @@ export async function ensureEngineRunning(maxWaitMs = 15000) {
 				PORT: String(LOCAL_PORT),
 				COOKIE_PATH: "cookies.json",
 				...(cookiesJson ? { COOKIES_JSON: cookiesJson } : {}),
+				...(process.env.YOUTUBE_SESSION_SERVER
+					? { YOUTUBE_SESSION_SERVER: process.env.YOUTUBE_SESSION_SERVER }
+					: {}),
+				...(process.env.CUSTOM_INNERTUBE_CLIENT
+					? { CUSTOM_INNERTUBE_CLIENT: process.env.CUSTOM_INNERTUBE_CLIENT }
+					: {}),
+				...(process.env.YOUTUBE_SESSION_INNERTUBE_CLIENT
+					? { YOUTUBE_SESSION_INNERTUBE_CLIENT: process.env.YOUTUBE_SESSION_INNERTUBE_CLIENT }
+					: {}),
 			};
 
 			console.log(`[CobaltEngine] Starting local engine at ${LOCAL_URL} using Node (${nodeBin})...`);

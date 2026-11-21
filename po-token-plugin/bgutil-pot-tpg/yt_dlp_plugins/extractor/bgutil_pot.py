@@ -48,17 +48,38 @@ except Exception:
 _PROVIDER_URL = os.environ.get("PO_TOKEN_PROVIDER_URL", "").rstrip("/")
 
 
-def _fetch_po_token(provider_url: str, client_name, timeout_ms: int):
-	"""Query the provider for a GVS token. Returns a bare token string or None.
+def _token_from_payload(data):
+	if isinstance(data, str):
+		return data or None
+	if isinstance(data, dict):
+		return data.get("poToken") or data.get("po_token") or data.get("token") or None
+	if isinstance(data, list):
+		for item in data:
+			found = _token_from_payload(item)
+			if found:
+				return found
+	return None
 
-	Accepts the common bgutil shapes (JSON {po_token|token}, a bare string, or
-	a list of token dicts). All failures return None — never raise.
+
+def _fetch_po_token(provider_url: str, client_name, content_binding, timeout_ms: int):
+	"""Query a bgutil provider. The official route is POST /get_pot.
+
+	The body uses content_binding, which is what that server requires.
+	Older paths (/token, /api/token) stay as fallbacks. Failures return None.
 	"""
 	if not provider_url:
 		return None
 
-	candidates = [f"{provider_url}/token", f"{provider_url}/api/token", f"{provider_url}/"]
-	payload = json.dumps({"client": client_name}).encode() if client_name else b""
+	binding = content_binding or client_name or "youtube"
+	payload = json.dumps({
+		"content_binding": binding,
+		"client": client_name or "WEB",
+	}).encode()
+	candidates = [
+		f"{provider_url}/get_pot",
+		f"{provider_url}/token",
+		f"{provider_url}/api/token",
+	]
 
 	for url in candidates:
 		try:
@@ -66,7 +87,7 @@ def _fetch_po_token(provider_url: str, client_name, timeout_ms: int):
 				url,
 				data=payload,
 				headers={"Content-Type": "application/json", "User-Agent": "yt-dlp-tpg/1.0"},
-				method="POST" if payload else "GET",
+				method="POST",
 			)
 			with urllib.request.urlopen(req, timeout=max(1, timeout_ms // 1000)) as res:
 				body = res.read().decode(errors="replace").strip()
@@ -75,19 +96,10 @@ def _fetch_po_token(provider_url: str, client_name, timeout_ms: int):
 				try:
 					data = json.loads(body)
 				except Exception:
-					# Some providers return the raw token string.
 					return body or None
-				if isinstance(data, str):
-					return data or None
-				if isinstance(data, dict):
-					return data.get("po_token") or data.get("token") or None
-				if isinstance(data, list):
-					for item in data:
-						if isinstance(item, dict):
-							tok = item.get("po_token") or item.get("token")
-							if tok:
-								return tok
-					return None
+				token = _token_from_payload(data)
+				if token:
+					return token
 		except Exception:
 			continue
 	return None
@@ -137,7 +149,12 @@ if _PTP_AVAILABLE:
 			except Exception:
 				pass
 
-			token = _fetch_po_token(_PROVIDER_URL, client_name, timeout_ms)
+			binding = (
+				getattr(request, "visitor_data", None)
+				or getattr(request, "data_sync_id", None)
+				or getattr(request, "video_id", None)
+			)
+			token = _fetch_po_token(_PROVIDER_URL, client_name, binding, timeout_ms)
 			if not token:
 				raise PoTokenProviderError(
 					f"BgUtil PTP: no token returned by provider at {_PROVIDER_URL or '(unset)'}"
