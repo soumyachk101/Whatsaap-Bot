@@ -1,3 +1,5 @@
+import { isBotGroupAdmin } from "../../../functions/botAdmin.js";
+
 const handler = async (sock, msg, from, args, msgInfoObj) => {
 	const { groupAdmins, groupMetadata, sendMessageWTyping, botNumber } = msgInfoObj;
 	// return sendMessageWTyping(
@@ -6,7 +8,7 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 	//     { quoted: msg }
 	// );
 
-	if (!groupAdmins.includes(botNumber[0]) && !groupAdmins.includes(botNumber[1])) {
+	if (!isBotGroupAdmin(groupAdmins, botNumber)) {
 		return sendMessageWTyping(from, { text: "❌ I'm not admin here." }, { quoted: msg });
 	}
 

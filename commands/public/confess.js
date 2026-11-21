@@ -1,4 +1,5 @@
 import { member } from "../../sqlite-DB/membersDataDb.js";
+import { isBotGroupAdmin } from "../../functions/botAdmin.js";
 
 const handler = async (sock, msg, from, args, msgInfoObj) => {
 	const { sendMessageWTyping, prefix, command, isGroup, groupMetadata, senderJid, groupAdmins = [], botNumber = [] } = msgInfoObj;
@@ -12,7 +13,7 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 		);
 	}
 
-	const isBotAdmin = groupAdmins.includes(botNumber[0]) || groupAdmins.includes(botNumber[1]);
+	const isBotAdmin = isBotGroupAdmin(groupAdmins, botNumber);
 	if (!isBotAdmin) {
 		return sendMessageWTyping(
 			from,

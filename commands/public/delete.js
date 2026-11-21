@@ -1,4 +1,4 @@
-import { extractPhoneNumber } from "../../functions/lidUtils.js";
+import { isBotGroupAdmin } from "../../functions/botAdmin.js";
 
 const handler = async (sock, msg, from, args, msgInfoObj) => {
 	const { botNumber, sendMessageWTyping, groupAdmins, senderJid } = msgInfoObj;
@@ -11,12 +11,9 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 
 		// Check if the sender is authorized to delete messages
 		const senderIsAdmin = groupAdmins.includes(senderJid);
-		const isBotAdmin = groupAdmins.includes(botNumber[0]) || groupAdmins.includes(botNumber[1]);
+		const isBotAdmin = isBotGroupAdmin(groupAdmins, botNumber);
 		const participant = msg.message.extendedTextMessage.contextInfo.participant;
-		// Use extractPhoneNumber for LID/PN compatibility
-		const isBotMessage =
-			extractPhoneNumber(participant) === extractPhoneNumber(botNumber[0]) ||
-			extractPhoneNumber(participant) === extractPhoneNumber(botNumber[1]);
+		const isBotMessage = isBotGroupAdmin([participant], botNumber);
 
 		if (!isBotMessage) {
 			if (!senderIsAdmin) {

@@ -1,9 +1,10 @@
 import { normalizeJID } from "../../../functions/lidUtils.js";
+import { isBotGroupAdmin } from "../../../functions/botAdmin.js";
 
 const handler = async (sock, msg, from, args, msgInfoObj) => {
 	const { evv, groupAdmins, sendMessageWTyping, botNumber } = msgInfoObj;
 
-	if (!groupAdmins.includes(botNumber[0]) && !groupAdmins.includes(botNumber[1])) {
+	if (!isBotGroupAdmin(groupAdmins, botNumber)) {
 		return sendMessageWTyping(from, { text: "❌ Bot needs to be admin to add members." }, { quoted: msg });
 	}
 	if (!evv && !msg.message.extendedTextMessage && !args[0]) {

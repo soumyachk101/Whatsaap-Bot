@@ -20,6 +20,7 @@ import { startBirthdayCron } from "./functions/birthdayCron.js";
 import adminRouter, { requireAdmin } from "./routes/admin.js";
 import { createBotData } from "./sqlite-DB/botDataDb.js";
 import cobaltEngineManager from "./functions/cobaltEngineManager.js";
+import { trustProxyEnabled } from "./functions/requestIp.js";
 
 import cors from "cors";
 import express from "express";
@@ -35,13 +36,12 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 
-// Trust exactly one proxy hop (Koyeb / a reverse proxy in front of the
-// container) so `req.ip` resolves to the REAL client address. Without this,
-// every request appears to come from the shared proxy IP, so the per-IP auth
-// throttle (routes/admin.js) would put all users in one bucket — one attacker
-// could lock out everyone's /api/pair and /api/login. In a plain-hosted
-// (no proxy) deployment this is a no-op: there is no X-Forwarded-For to read.
-app.set("trust proxy", 1);
+// Trust a proxy hop only when one is actually in front. On a direct EC2
+// listener, trusting the hop makes X-Forwarded-For the client address and
+// the login/pairing throttle can be rotated away. Set TRUST_PROXY=1 behind
+// a reverse proxy so req.ip is the real client.
+const proxyHops = trustProxyEnabled() ? 1 : 0;
+if (proxyHops) app.set("trust proxy", proxyHops);
 
 // CORS: never run wide-open (the old `origin: true` + credentials: true let
 // any attacker page make credentialed cross-origin calls to /api/admin/*).
@@ -79,9 +79,9 @@ const sessionMiddleware = session({
 	resave: false,
 	saveUninitialized: false,
 	cookie: {
-		// ONLY use secure cookies if NOT on localhost.
-		// Browsers block secure cookies on plain HTTP (localhost).
-		secure: false, // Set to false for compatibility, we handle security via httpOnly and sameSite
+		// "auto" marks the cookie Secure on HTTPS (including a trusted proxy's
+		// X-Forwarded-Proto) and leaves it usable on plain HTTP localhost.
+		secure: "auto",
 		httpOnly: true,
 		maxAge: 24 * 60 * 60 * 1000, // 24 hours
 		sameSite: "lax"
@@ -130,6 +130,8 @@ app.get(["/admin", "/admin/*"], (req, res, next) => {
 });
 
 let port = Number(process.env.PORT) || 8000;
+let httpServer = null;
+let shuttingDown = false;
 
 const wss = new WebSocketServer({
 	noServer: true,
@@ -148,6 +150,7 @@ function listenPort(p) {
 			console.warn("[CobaltEngine] Startup notice:", err.message);
 		});
 	});
+	httpServer = server;
 	server.on("upgrade", (request, socket, head) => {
 		wss.handleUpgrade(request, socket, head, (webSocket) => {
 			wss.emit("connection", webSocket, request);
@@ -338,20 +341,29 @@ process.on("uncaughtException", function (err) {
 });
 
 function gracefulShutdown(signal) {
+	if (shuttingDown) return;
+	shuttingDown = true;
 	console.log(`\n🔄 Received ${signal}. Starting graceful shutdown...`);
-	server.close(() => {
-		console.log("✅ HTTP server closed");
-		wss.clients.forEach((client) => client.close());
-		cobaltEngineManager.stopEngine();
-		memoryManager.destroy();
-		performanceMonitor.saveMetrics();
+	const finish = () => {
+		try { wss.clients.forEach((client) => client.close()); } catch {}
+		try { cobaltEngineManager.stopEngine(); } catch {}
+		try { memoryManager.destroy(); } catch {}
+		try { performanceMonitor.saveMetrics(); } catch {}
 		console.log("✅ Graceful shutdown completed");
 		process.exit(0);
-	});
+	};
 	setTimeout(() => {
 		console.error("❌ Forced shutdown due to timeout");
 		process.exit(1);
 	}, 10_000);
+	if (httpServer && typeof httpServer.close === "function") {
+		httpServer.close(() => {
+			console.log("✅ HTTP server closed");
+			finish();
+		});
+	} else {
+		finish();
+	}
 }
 
 process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));

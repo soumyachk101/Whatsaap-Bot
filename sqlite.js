@@ -83,9 +83,85 @@ if (rawMongoUri) {
 	console.log("ℹ️ No MONGO_URI provided. Using local SQLite database.");
 }
 
+const docLocks = new Map();
+
+// Serializes read-modify-write of one document. The SQLite body must stay
+// synchronous so two messages cannot both read the same JSON and drop an increment.
+function withDocLock(key, fn) {
+	const prev = docLocks.get(key) || Promise.resolve();
+	const run = prev.then(() => fn(), () => fn());
+	const tracked = run.finally(() => {
+		if (docLocks.get(key) === tracked) docLocks.delete(key);
+	});
+	docLocks.set(key, tracked);
+	return tracked;
+}
+
 class Collection {
 	constructor(tableName) {
 		this.tableName = tableName;
+	}
+
+	_loadSqliteById(query) {
+		const id = query._id || query.id;
+		if (!id) return null;
+		if (this.tableName === "AuthState") {
+			const row = sqliteDb.prepare(`SELECT * FROM AuthState WHERE id = ?`).get(id);
+			if (!row) return null;
+			return { _id: row.id, value: row.value };
+		}
+		if (this.tableName === "AuthTable") {
+			const row = sqliteDb.prepare(`SELECT * FROM AuthTable WHERE id = ?`).get(id);
+			if (!row) return null;
+			const item = {
+				_id: row.id,
+				...row,
+				disabledGlobally: JSON.parse(row.disabledGlobally || "[]"),
+				plugins: JSON.parse(row.plugins || "{}"),
+			};
+			if (Object.keys(query).length > 1 && !this._matchItem(item, query)) return null;
+			return item;
+		}
+		const row = sqliteDb.prepare(`SELECT * FROM ${this.tableName} WHERE id = ?`).get(id);
+		if (!row) return null;
+		const data = JSON.parse(row.data);
+		data._id = row.id;
+		if (Object.keys(query).length > 1 && !this._matchItem(data, query)) return null;
+		return data;
+	}
+
+	async mutateJson(id, mutator) {
+		if (!id || typeof mutator !== "function") return { matchedCount: 0 };
+		// Same lock as updateOne so a full-document replace cannot clobber
+		// a field update that landed on this id in the same process.
+		return withDocLock(`${this.tableName}:${id}`, async () => {
+			if (mongoDbInstance) {
+				try {
+					const col = mongoDbInstance.collection(this.tableName);
+					const existing = await col.findOne({ _id: id });
+					const data = existing ? { ...existing } : { _id: id };
+					mutator(data);
+					await col.replaceOne({ _id: id }, data, { upsert: true });
+					return { matchedCount: 1 };
+				} catch (err) {
+					console.error(`[Mongo ${this.tableName} mutate error]`, err.message);
+				}
+			}
+			if (this.tableName === "AuthState" || this.tableName === "AuthTable") {
+				throw new Error("mutateJson is only for JSON document tables");
+			}
+			return sqliteDb.transaction(() => {
+				const existing = this._loadSqliteById({ _id: id });
+				const data = existing || { _id: id };
+				mutator(data);
+				const payload = JSON.stringify(data);
+				const updated = sqliteDb.prepare(`UPDATE ${this.tableName} SET data = ? WHERE id = ?`).run(payload, id);
+				if (updated.changes === 0) {
+					sqliteDb.prepare(`INSERT INTO ${this.tableName} (id, data) VALUES (?, ?)`).run(id, payload);
+				}
+				return { matchedCount: 1 };
+			})();
+		});
 	}
 
 	async _mongoOp(op) {
@@ -401,14 +477,21 @@ class Collection {
 	}
 
 	async updateOne(query, update, options = {}) {
-		const mongoResult = await this._mongoOp(() => mongoDbInstance.collection(this.tableName).updateOne(query, update, options));
-		if (mongoResult !== null) return mongoResult;
+		const id = query._id || query.id;
+		const apply = async () => {
+			const mongoResult = await this._mongoOp(() => mongoDbInstance.collection(this.tableName).updateOne(query, update, options));
+			if (mongoResult !== null) return mongoResult;
+			if (!id) return { matchedCount: 0 };
+			return sqliteDb.transaction(() => this._applySqliteUpdate(query, update, options))();
+		};
+		if (!id) return apply();
+		return withDocLock(`${this.tableName}:${id}`, apply);
+	}
 
-		// SQLite Fallback
+	_applySqliteUpdate(query, update, options = {}) {
 		const id = query._id || query.id;
 		if (!id) return { matchedCount: 0 };
-
-		let existing = await this.findOne(query);
+		let existing = this._loadSqliteById(query);
 		let wasUpserted = false;
 		if (!existing && options.upsert) {
 			existing = { _id: id };

@@ -89,13 +89,23 @@ export function makePinnedLookup(allow, opts = {}) {
 export async function ensureHostPinned(allow, host, opts = {}) {
 	const trusted = opts.trusted || [];
 	const key = String(host).toLowerCase().replace(/^\[|\]$/g, "");
-	// Trusted entries may be "host" (any port) or "host:port" (exact port).
+	// "host" trusts every port. "host:port" trusts that port only, so a
+	// loopback engine on 9000 does not make 127.0.0.1:22 reachable.
 	const port = opts.port ? String(opts.port) : "";
-	const trustedHit = trusted.some(
-		(t) => t === key || (port !== "" && t === `${key}:${port}`)
-	);
+	const trustedHit = trusted.some((entry) => {
+		const t = String(entry).toLowerCase();
+		if (/^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(t)) {
+			return port !== "" && t === `${key}:${port}`;
+		}
+		return t === key;
+	});
 
-	if (allow.has(key)) return true;
+	if (allow.has(key)) {
+		const pinned = allow.get(key);
+		const pinnedBlocked = pinned && [...pinned].some((ip) => isBlockedIp(ip));
+		if (!pinnedBlocked || trustedHit) return true;
+		throw ssrfError(`blocked IP literal ${key}${port ? `:${port}` : ""}`);
+	}
 
 	// IP literal
 	const isIpLiteral = key.includes(":") || /^\d{1,3}(\.\d{1,3}){3}$/.test(key);
@@ -168,8 +178,12 @@ export async function safeAxiosGet(url, cfg = {}, opts = {}) {
 
 	// Start with any caller-provided pinned map; validate the start host.
 	const allow = opts.allow ? new Map(opts.allow) : new Map();
-	const startHost = new URL(url).hostname;
-	await ensureHostPinned(allow, startHost, { trusted, dnsLookup: opts.dnsLookup });
+	const start = new URL(url);
+	await ensureHostPinned(allow, start.hostname, {
+		trusted,
+		port: start.port,
+		dnsLookup: opts.dnsLookup,
+	});
 
 	const lookup = makePinnedLookup(allow, opts);
 	let current = url;

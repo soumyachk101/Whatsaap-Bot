@@ -1,4 +1,4 @@
-import { extractPhoneNumber } from "../../../functions/lidUtils.js";
+import { isBotGroupAdmin } from "../../../functions/botAdmin.js";
 
 const handler = async (sock, msg, from, args, msgInfoObj) => {
 	let { botNumber, sendMessageWTyping, groupAdmins } = msgInfoObj;
@@ -9,14 +9,9 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 		}
 
 		const participant = msg.message.extendedTextMessage.contextInfo.participant;
-		// Use extractPhoneNumber for LID/PN compatibility
-		if (
-			!(
-				extractPhoneNumber(participant) == extractPhoneNumber(botNumber[0]) ||
-				extractPhoneNumber(participant) == extractPhoneNumber(botNumber[1])
-			)
-		) {
-			if (!groupAdmins.includes(botNumber[0]) && !groupAdmins.includes(botNumber[1]))
+		const isBotMessage = isBotGroupAdmin([participant], botNumber);
+		if (!isBotMessage) {
+			if (!isBotGroupAdmin(groupAdmins, botNumber))
 				return sendMessageWTyping(
 					from,
 					{ text: `❌ Bot need to be admin in order to delete messages.` },
@@ -31,11 +26,8 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 			participant: msg.message.extendedTextMessage.contextInfo.participant,
 		};
 
-		if (
-			extractPhoneNumber(participant) == extractPhoneNumber(botNumber[0]) ||
-			extractPhoneNumber(participant) == extractPhoneNumber(botNumber[1])
-		) {
-			options.remoteJid = botNumber[0];
+		if (isBotMessage) {
+			options.remoteJid = botNumber.find((id) => String(id).endsWith("@s.whatsapp.net")) || botNumber[0];
 			options.fromMe = true;
 		}
 

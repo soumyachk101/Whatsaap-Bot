@@ -9,6 +9,8 @@ import { groupMetadataCache } from "../functions/getSocket.js";
 import mdClient from "../sqlite.js";
 import QRCode from "qrcode";
 import { isAdminPassword, adminPasswordConfigured } from "../functions/adminAuth.js";
+import { clientAddress } from "../functions/requestIp.js";
+import { shouldLetSupervisorRestart } from "../functions/processRestart.js";
 
 const router = Router();
 
@@ -35,7 +37,7 @@ const consumeAuthSlot = (ip) => {
 	const r = authThrottle.consume(ip);
 	return r.allowed ? { throttled: false, retryAfterMs: 0 } : { throttled: true, retryAfterMs: r.retryAfterMs };
 };
-const clientIp = (req) => req.ip || req.socket?.remoteAddress || "unknown";
+const clientIp = (req) => clientAddress(req);
 
 // Back-compat helpers (any other caller can still use the old names).
 const isAuthThrottled = (ip) => consumeAuthSlot(ip).throttled;
@@ -391,6 +393,12 @@ router.post("/api/admin/reconnect", requireAdmin, async (req, res) => {
 router.post("/api/admin/restart", requireAdmin, (req, res) => {
 	res.json({ ok: true, message: "Process restarting…" });
 	setTimeout(async () => {
+		// Under PM2, exiting is enough. Spawning a second node fights the
+		// supervisor for the same WhatsApp session (status 440).
+		if (shouldLetSupervisorRestart()) {
+			process.exit(0);
+			return;
+		}
 		const { spawn } = await import("child_process");
 		const child = spawn(process.execPath, process.argv.slice(1), {
 			cwd: process.cwd(), env: process.env, stdio: "inherit", detached: true,

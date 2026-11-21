@@ -11,13 +11,13 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 		return sendMessageWTyping(from, { text: "❌ *Provide on/off*\nUsage: #bot on/off" }, { quoted: msg });
 	}
 
-	const { group } = await import("../../../sqlite-DB/groupDataDb.js");
+	const { updateGroupData } = await import("../../../sqlite-DB/groupDataDb.js");
 	const status = args[0].toLowerCase();
 	const grpName = groupMetadata?.subject || "this group";
 
 	if (status === "on") {
 		try {
-			await group.updateOne({ _id: from }, { $set: { isBotOn: true } });
+			await updateGroupData(from, { $set: { isBotOn: true } });
 			const text = botStatusMessages.activated(grpName);
 			await sock.sendMessage(from, { text }, { quoted: msg });
 			await sock.sendMessage(from, { react: { text: "🟢", key: msg.key } }).catch(() => {});
@@ -26,7 +26,7 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 		}
 	} else if (status === "off") {
 		try {
-			await group.updateOne({ _id: from }, { $set: { isBotOn: false } });
+			await updateGroupData(from, { $set: { isBotOn: false } });
 			const text = botStatusMessages.deactivated(grpName);
 			await sock.sendMessage(from, { text }, { quoted: msg });
 			await sock.sendMessage(from, { react: { text: "🔴", key: msg.key } }).catch(() => {});

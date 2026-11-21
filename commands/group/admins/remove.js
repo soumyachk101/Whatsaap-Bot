@@ -1,3 +1,4 @@
+import { isBotGroupAdmin } from "../../../functions/botAdmin.js";
 import { config } from "dotenv";
 config();
 const myNums = process.env.MY_NUMBER ? process.env.MY_NUMBER.split(",").map(n => n.trim()).filter(Boolean) : [];
@@ -14,7 +15,7 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 	//     { quoted: msg }
 	// );
 
-	if (!groupAdmins.includes(botNumber[0]) && !groupAdmins.includes(botNumber[1])) {
+	if (!isBotGroupAdmin(groupAdmins, botNumber)) {
 		return sendMessageWTyping(from, { text: `❌ I'm not admin here` }, { quoted: msg });
 	}
 

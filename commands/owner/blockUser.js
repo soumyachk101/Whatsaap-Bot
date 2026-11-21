@@ -5,8 +5,10 @@ const myNumber = [
 	...myNumbers.map(n => n + "@s.whatsapp.net"),
 	...myNumbers.map(n => n + "@lid"),
 ];
-import { member } from "../../sqlite-DB/membersDataDb.js";
-import { extractPhoneNumber, normalizeJID } from "../../functions/lidUtils.js";
+import { member, clearMemberCache } from "../../sqlite-DB/membersDataDb.js";
+import { extractPhoneNumber, resolveMemberIdentity } from "../../functions/lidUtils.js";
+import { blockTargetIds } from "../../functions/blockTargets.js";
+import { isBotGroupAdmin } from "../../functions/botAdmin.js";
 
 const handler = async (sock, msg, from, args, msgInfoObj) => {
 	const { command, botNumber, sendMessageWTyping } = msgInfoObj;
@@ -23,28 +25,30 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 	const targetNumber = extractPhoneNumber(taggedJid);
 
 	if (
-		targetNumber == extractPhoneNumber(botNumber[0]) ||
-		targetNumber == extractPhoneNumber(botNumber[1]) ||
-		myNumber.map((m) => extractPhoneNumber(m)).includes(targetNumber)
+		isBotGroupAdmin([taggedJid], botNumber) ||
+		(targetNumber && (
+			targetNumber == extractPhoneNumber(botNumber[0]) ||
+			targetNumber == extractPhoneNumber(botNumber[1]) ||
+			myNumber.map((m) => extractPhoneNumber(m)).includes(targetNumber)
+		))
 	)
 		return sendMessageWTyping(from, { text: `_Command Can't be used on Bot / Mod / Owner_.💀` }, { quoted: msg });
 
-	if (command == "block") {
-		const dbJid = targetNumber + "@lid";
-		member.updateOne({ _id: dbJid }, { $set: { isBlock: true } }).then(() => {
-			sendMessageWTyping(from, { text: `❌ Blocked` }, { quoted: msg });
-		}).catch((err) => {
-			sendMessageWTyping(from, { text: `❌ Error: ${err.message}` }, { quoted: msg });
-		});
+	const identity = resolveMemberIdentity(taggedJid, msgInfoObj.groupMetadata, sock);
+	const ids = blockTargetIds(identity, taggedJid);
+	if (ids.length === 0) {
+		return sendMessageWTyping(from, { text: "❌ Could not identify the user." }, { quoted: msg });
 	}
+	const blocked = command == "block";
 
-	if (command == "unblock") {
-		const dbJid = targetNumber + "@lid";
-		member.updateOne({ _id: dbJid }, { $set: { isBlock: false } }).then(() => {
-			sendMessageWTyping(from, { text: `✅ *Unblocked*` }, { quoted: msg });
-		}).catch((err) => {
-			sendMessageWTyping(from, { text: `❌ Error: ${err.message}` }, { quoted: msg });
-		});
+	try {
+		await Promise.all(ids.map(async (id) => {
+			await member.updateOne({ _id: id }, { $set: { isBlock: blocked } }, { upsert: true });
+			clearMemberCache(id);
+		}));
+		sendMessageWTyping(from, { text: blocked ? `❌ Blocked` : `✅ *Unblocked*` }, { quoted: msg });
+	} catch (err) {
+		sendMessageWTyping(from, { text: `❌ Error: ${err.message}` }, { quoted: msg });
 	}
 };
 

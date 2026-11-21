@@ -178,6 +178,26 @@ test("safeAxiosGet: redirect loop exceeding maxRedirects is rejected", async () 
 	);
 });
 
+test("ensureHostPinned: trusted host:port does not allow another loopback port", async () => {
+	const allow = new Map();
+	await ensureHostPinned(allow, "127.0.0.1", { port: "9000", trusted: ["127.0.0.1:9000"] });
+	await assert.rejects(
+		() => ensureHostPinned(allow, "127.0.0.1", { port: "22", trusted: ["127.0.0.1:9000"] }),
+		(e) => e.code === "ssrf_blocked"
+	);
+});
+
+test("safeAxiosGet: trusted cobalt port does not follow a redirect to another loopback port", async () => {
+	const ax = scriptAxios([
+		{ status: 302, headers: { location: "http://127.0.0.1:22/" } },
+	]);
+	await assert.rejects(
+		() => safeAxiosGet("http://127.0.0.1:9000/media", {}, { ax, trusted: ["127.0.0.1:9000"] }),
+		(e) => e.code === "ssrf_blocked"
+	);
+	assert.strictEqual(ax.calls.length, 1, "the other loopback port must not be requested");
+});
+
 test("safeAxiosGet: trusted first-party host (local engine) is allowed", async () => {
 	const ax = scriptAxios([{ status: 200, data: "engine-ok" }]);
 	const res = await safeAxiosGet("http://127.0.0.1:9000/media", {}, {

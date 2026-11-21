@@ -56,5 +56,32 @@ const clearMemberCache = (jid) => {
 	else memberCache.clear();
 };
 
-export { createMembersData, getMemberData, member, clearMemberCache };
+const MEMBER_XP = {
+	texttotal: 5,
+	imagetotal: 8,
+	videototal: 10,
+	stickertotal: 3,
+	pdftotal: 5,
+};
+
+const recordIncomingMemberMessage = async (memberId, name, mediaTypeField) => {
+	if (!memberId || !mediaTypeField) return;
+	const xpGain = MEMBER_XP[mediaTypeField] ?? 3;
+	await member.mutateJson(memberId, (data) => {
+		if (data.isBlock === undefined) data.isBlock = false;
+		if (data.totalmsg === undefined) data.totalmsg = 0;
+		if (data.xp === undefined) data.xp = 0;
+		for (const field of Object.keys(MEMBER_XP)) {
+			if (data[field] === undefined) data[field] = 0;
+		}
+		data.username = name || data.username || "";
+		data.totalmsg = (Number(data.totalmsg) || 0) + 1;
+		data[mediaTypeField] = (Number(data[mediaTypeField]) || 0) + 1;
+		data.xp = (Number(data.xp) || 0) + xpGain;
+		data.lastXPGain = Date.now();
+	});
+	clearMemberCache(memberId);
+};
+
+export { createMembersData, getMemberData, member, clearMemberCache, recordIncomingMemberMessage };
 

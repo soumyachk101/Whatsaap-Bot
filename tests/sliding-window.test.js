@@ -90,12 +90,11 @@ test("routes/admin.js uses the bounded sliding-window limiter", () => {
 	assert(!/authAttempts\s*=\s*new Map/.test(adminSrc), "inline unbounded authAttempts Map still present");
 });
 
-test("index.js trusts exactly one proxy hop (real client IP behind Koyeb)", () => {
+test("index.js trusts a proxy hop only when TRUST_PROXY is set", () => {
 	const indexSrc = fs.readFileSync(path.join(projectRoot, "index.js"), "utf8");
-	assert(
-		/app\.set\(\s*["']trust proxy["']\s*,\s*1\s*\)/.test(indexSrc),
-		"trust proxy 1 not set — req.ip would be the proxy IP behind Koyeb"
-	);
+	assert.match(indexSrc, /trustProxyEnabled\(\)/);
+	assert.doesNotMatch(indexSrc, /app\.set\(\s*["']trust proxy["']\s*,\s*1\s*\)/);
+	assert.match(adminSrc, /clientAddress/);
 });
 
 // ── Run + print ─────────────────────────────────────────────────────────────

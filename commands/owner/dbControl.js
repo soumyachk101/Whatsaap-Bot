@@ -37,7 +37,7 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 				const phoneNum = extractPhoneNumber(rawParticipant);
 				id = phoneNum ? `${phoneNum}@s.whatsapp.net` : rawParticipant;
 				break;
-			case "bot":
+			case "botdb":
 				collection = bot;
 				getDataFunc = getBotData;
 				id = "bot";
@@ -60,8 +60,8 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 };
 
 export default () => ({
-	cmd: ["group", "member", "bot"],
+	cmd: ["group", "member", "botdb"],
 	desc: "Control Database",
-	usage: "group | member | bot",
+	usage: "group | member | botdb",
 	handler,
 });

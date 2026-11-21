@@ -142,9 +142,10 @@ const safeMediaUrl = async (url) => {
  * @returns {Promise<import("axios").AxiosResponse>}
  */
 const fetchMediaPinned = (url, cfg = {}) => {
-	// Trust the local engine host only; everything else must prove public.
-	// `trusted` entries are compared against the URL hostname (no port).
-	return safeAxiosGet(url, cfg, { trusted: ["127.0.0.1"] });
+	// Trust only the local engine's port. A bare 127.0.0.1 entry would
+	// also allow every other port on loopback.
+	const localPort = String(process.env.LOCAL_COBALT_PORT || "9000");
+	return safeAxiosGet(url, cfg, { trusted: [`127.0.0.1:${localPort}`] });
 };
 
 const isPrivateHostname = async (hostname) => {
@@ -603,6 +604,12 @@ function buildYtDlpArgsForClient(url, outputDir, audioOnly, playerClient, cookie
 }
 
 export const downloadWithYtDlp = async (url, outputDir = null, audioOnly = false, signal = null) => {
+	// yt-dlp follows redirects itself. Reject a chain that leaves the public
+	// internet before the binary ever sees the URL. Search syntax (scsearch1:)
+	// is not an HTTP URL and is left to yt-dlp.
+	if (typeof url === "string" && /^https?:\/\//i.test(url)) {
+		await followSafeRedirects(url);
+	}
 	const isYouTube = url.includes("youtube.com") || url.includes("youtu.be");
 	const isInstagram = url.includes("instagram.com");
 	const cookiePath = isYouTube
@@ -1001,6 +1008,9 @@ export async function ensureWhatsAppCompatibleMedia(filePath, audioOnly = false)
  */
 export const downloadInstagramMedia = async (url, outputDir = null, audioOnly = false, signal = null) => {
 	const normalizedUrl = normalizeInstagramUrl(url);
+	if (typeof normalizedUrl === "string" && /^https?:\/\//i.test(normalizedUrl)) {
+		await followSafeRedirects(normalizedUrl);
+	}
 	const cookiePath = getInstagramCookieFilePath();
 	const outDir = outputDir || process.env.TEMP_DIR || path.join(process.cwd(), "temp");
 	if (!fs.existsSync(outDir)) {

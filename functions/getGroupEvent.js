@@ -2,6 +2,7 @@ import sendToTelegram, { escapeHtml } from "./telegramLogger.js";
 import { fake_quoted } from "./getFakeQuoted.js";
 import { getGroupData, createGroupData, group } from "../sqlite-DB/groupDataDb.js";
 import { extractPhoneNumber, getPreferredJID, resolveMemberIdentity } from "./lidUtils.js";
+import { nonIndianJoiners } from "./groupGuards.js";
 import { groupMetadataCache } from "./getSocket.js";
 import { randomWelcome, randomGoodbye, sendWithTyping, premiumBox } from "./messageFormatter.js";
 
@@ -50,15 +51,14 @@ const getGroupEvent = async (sock, events, cache) => {
 		if (groupDataDB.welcome !== "off" && Array.isArray(events.participants)) {
 			for (const member of events.participants) {
 				const memberJid = typeof member === "string" ? member : (member?.id || member?.jid || member?.phoneNumber || "");
+				if (!memberJid) continue;
 				const identity = resolveMemberIdentity(memberJid, groupMetadata, sock);
 				const phoneNumber = identity.phoneNumber || getPhone(member, groupMetadata, sock);
-				if (!phoneNumber) continue;
-
-				const mentionTag = `@${phoneNumber}`;
-				const displayName = member?.notify || member?.name || phoneNumber;
+				const mentionTag = phoneNumber ? `@${phoneNumber}` : "@member";
+				const displayName = member?.notify || member?.name || phoneNumber || "member";
 				const mentionsList = identity.allJids.length > 0
 					? identity.allJids
-					: [`${phoneNumber}@s.whatsapp.net`];
+					: (phoneNumber ? [`${phoneNumber}@s.whatsapp.net`] : [memberJid]);
 
 				// Pick and format welcome text
 				let welcomeText = "";
@@ -97,14 +97,8 @@ const getGroupEvent = async (sock, events, cache) => {
 
 		// 91Only Check
 		if (groupDataDB.is91Only === true && Array.isArray(events.participants)) {
-			const nonIndianParticipants = events.participants.filter((p) => {
-				const phoneNumber = getPhone(p);
-				return phoneNumber && !phoneNumber.startsWith("91");
-			});
-			if (nonIndianParticipants.length > 0) {
-				const toRemove = nonIndianParticipants.map((p) =>
-					typeof p === "string" ? p : (p.id || p.jid || p.phoneNumber)
-				);
+			const toRemove = nonIndianJoiners(events.participants, groupMetadata, sock);
+			if (toRemove.length > 0) {
 				sock.groupParticipantsUpdate(jid, toRemove, "remove").catch(() => {});
 				sock.sendMessage(
 					jid,

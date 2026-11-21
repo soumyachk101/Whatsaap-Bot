@@ -6,8 +6,8 @@ import notifyOwner from "./getOwnerSend.js";
 import { readFileEfficiently } from "./fileUtils.js";
 import getGroupAdmins from "./getGroupAdmins.js";
 import { stickerForward, forwardGroup } from "../functions/getStickerForward.js";
-import { createMembersData, getMemberData, member } from "../sqlite-DB/membersDataDb.js";
-import { createGroupData, getGroupData, recordGroupDailyStats, group } from "../sqlite-DB/groupDataDb.js";
+import { createMembersData, getMemberData, recordIncomingMemberMessage } from "../sqlite-DB/membersDataDb.js";
+import { createGroupData, getGroupData, recordIncomingGroupMessage, group } from "../sqlite-DB/groupDataDb.js";
 import { commandsPublic, commandsMembers, commandsAdmins, commandsOwners, commandsReady } from "./getAddCommands.js";
 import { getBotData } from "../sqlite-DB/botDataDb.js";
 import { downloadMediaMessage } from "baileys";
@@ -16,6 +16,8 @@ import { groupMetadataCache, getOrFetchGroupMetadata } from "./getSocket.js";
 import { extractPhoneNumber, isLID, resolveMemberIdentity } from "./lidUtils.js";
 import { logCommandEvent, logMessageEvent } from "./botLogger.js";
 import { sanitizeUserError } from "./errorUtils.js";
+import { wasOutgoingText, wasSentByBot } from "./ownMessageGuard.js";
+import { asGroupDocument } from "./groupGuards.js";
 
 const parseNumberEnv = (envVal) => {
 	if (!envVal) return [];
@@ -269,6 +271,11 @@ const getCommand = async (sock, msg, cache) => {
 				body = body.startsWith(configuredPrefix) ? body : configuredPrefix + body;
 		}
 
+		// Echoes of messages this process just sent are not the owner typing.
+		if (msg.key?.fromMe && (wasSentByBot(msg.key) || wasOutgoingText(from, body))) {
+			return;
+		}
+
 		const matchedPrefix = validPrefixes.find((p) => body.startsWith(p));
 		const isCmd = Boolean(matchedPrefix);
 		let command = "";
@@ -347,10 +354,10 @@ const getCommand = async (sock, msg, cache) => {
 		const updateName = msg.key.fromMe ? sock.user?.name : msg.pushName;
 		logMessageEvent(updateId, isGroup ? from : null);
 
-		// Asynchronous non-blocking background database stats tracking
+		// Asynchronous non-blocking background database stats tracking.
+		// Member and group counters are each applied in one locked write.
 		setImmediate(async () => {
 			try {
-				await createMembersData(updateId, updateName);
 				if (senderJid !== updateId) {
 					await createMembersData(senderJid, msg.pushName || "");
 				}
@@ -363,45 +370,12 @@ const getCommand = async (sock, msg, cache) => {
 					type === "documentMessage" ? "pdftotal" : null;
 
 				if (mediaTypeField) {
-					const xpGain = (
-						mediaTypeField === "texttotal" ? 5 :
-						mediaTypeField === "imagetotal" ? 8 :
-						mediaTypeField === "videototal" ? 10 :
-						mediaTypeField === "stickertotal" ? 3 :
-						mediaTypeField === "pdftotal" ? 5 : 3
-					);
-
-					await member.updateOne(
-						{ _id: updateId },
-						{
-							$inc: { totalmsg: 1, [mediaTypeField]: 1, xp: xpGain },
-							$set: { username: updateName, lastXPGain: Date.now() }
-						}
-					).catch((e) => console.error("[member update error]", e.message));
-
+					await recordIncomingMemberMessage(updateId, updateName, mediaTypeField);
 					if (isGroup) {
-						const r = await group.updateOne(
-							{ _id: from, "members.id": updateId },
-							{
-								$inc: { "members.$.count": 1, [`members.$.${mediaTypeField}`]: 1 },
-								$set: { "members.$.name": updateName },
-							}
-						).catch(() => null);
-
-						if (r && r.matchedCount === 0) {
-							const newMember = {
-								id: updateId, name: updateName, count: 1,
-								texttotal: 0, imagetotal: 0, videototal: 0, stickertotal: 0, pdftotal: 0,
-							};
-							newMember[mediaTypeField] = 1;
-							await group.updateOne(
-								{ _id: from },
-								{ $push: { members: newMember } }
-							).catch(() => {});
-						}
-						await group.updateOne({ _id: from }, { $inc: { totalMsgCount: 1 } }).catch(() => {});
-						await recordGroupDailyStats(from, mediaTypeField).catch(() => {});
+						await recordIncomingGroupMessage(from, updateId, updateName, mediaTypeField);
 					}
+				} else {
+					await createMembersData(updateId, updateName);
 				}
 			} catch (e) {
 				console.error("[background stats tracking error]", e.message);
@@ -423,10 +397,13 @@ const getCommand = async (sock, msg, cache) => {
 			}
 		}
 
-		const [senderData, groupData] = await Promise.all([
-			getMemberData(senderJid),
+		const blockIds = [...new Set([senderJid, senderPnJid, ...(senderIdentity.allJids || [])].filter(Boolean))];
+		const [blockRows, groupDataRaw] = await Promise.all([
+			Promise.all(blockIds.map((id) => getMemberData(id))),
 			isGroup ? getGroupData(from) : Promise.resolve(null),
 		]);
+		const senderData = blockRows[0];
+		const groupData = asGroupDocument(groupDataRaw);
 
 		if (isGroup && groupData && groupMetadata?.subject && groupMetadata.subject !== from && groupData.grpName !== groupMetadata.subject) {
 			group.updateOne({ _id: from }, { $set: { grpName: groupMetadata.subject } }).catch(() => {});
@@ -495,7 +472,7 @@ const getCommand = async (sock, msg, cache) => {
 			}
 		}
 
-		if (senderData?.isBlock) return;
+		if (blockRows.some((row) => row && typeof row === "object" && row.isBlock)) return;
 
 		const isChatBotOn = groupData ? groupData.isChatBotOn : false;
 		if (isCmd && isGroup && isChatBotOn && (type == "conversation" || type == "extendedTextMessage")) {

@@ -7,6 +7,7 @@ import P from "pino";
 const logger = P({ level: "silent" }); // Set to "error" to allow essential logs but suppress debug spam
 
 import { group } from "../sqlite-DB/groupDataDb.js";
+import { rememberOutgoingText, rememberSentMessage } from "./ownMessageGuard.js";
 
 // Optimized caches with reduced memory footprint
 const msgRetryCounterCache = new NodeCache({
@@ -242,7 +243,7 @@ const socket = async () => {
 		keepAliveIntervalMs: 30000,
 
 		browser: ["Ubuntu", "Chrome", "20.0.04"],
-		emitOwnEvents: true,
+		emitOwnEvents: false,
 		retryRequestDelayMs: 150,
 		maxMsgRetryCount: 3,
 
@@ -252,6 +253,17 @@ const socket = async () => {
 		// keep this minimal
 		patchMessageBeforeSending: (msg) => msg,
 	});
+
+	const rawSendMessage = sock.sendMessage.bind(sock);
+	sock.sendMessage = async (jid, content, options) => {
+		if (content && typeof content === "object") {
+			rememberOutgoingText(jid, content.text);
+			rememberOutgoingText(jid, content.caption);
+		}
+		const sent = await rawSendMessage(jid, content, options);
+		rememberSentMessage(sent?.key);
+		return sent;
+	};
 
 	async function getMessage(key) {
 		try {
