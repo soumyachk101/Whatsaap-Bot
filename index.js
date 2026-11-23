@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: depends on Express, session storage, WhatsApp connection and admin routes
+ * [OUTPUT]: starts the HTTP, WebSocket and WhatsApp bot services
+ * [POS]: application composition root; wires transport, authentication and lifecycle modules
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import "dotenv/config";
 
 // Ensure Homebrew and standard system binary paths are available globally
@@ -232,11 +238,24 @@ app.locals.getLastQR = () => lastQR;
 // ── WebSocket server ──────────────────────────────────────────────────────────
 wss.on("connection", async (ws, req) => {
 	// Origin validation — accept same-origin, configured ALLOWED_ORIGIN, or localhost
-	const origin = req.headers.origin || req.headers.referer || "";
+	const originHeader = req.headers.origin || req.headers.referer || "";
+	let origin;
+	try {
+		origin = new URL(originHeader).origin;
+	} catch {
+		origin = "";
+	}
 	const host = req.headers.host;
-	const isSameOrigin = host && (origin === `https://${host}` || origin === `http://${host}` || origin.startsWith(`https://${host}/`) || origin.startsWith(`http://${host}/`));
+	const requestProtocol = req.socket.encrypted || (trustProxyEnabled() && req.headers["x-forwarded-proto"] === "https") ? "https:" : "http:";
+	let isSameOrigin = false;
+	try {
+		const requestHost = new URL(`${requestProtocol}//${host}`).host;
+		isSameOrigin = Boolean(origin) && new URL(origin).host === requestHost && new URL(origin).protocol === requestProtocol;
+	} catch {}
 	const allowedOrigins = [process.env.ALLOWED_ORIGIN, "http://localhost:8000", "http://127.0.0.1:8000", "http://localhost:5173", "http://localhost:3000"].filter(Boolean);
-	const isAllowed = isSameOrigin || allowedOrigins.some(o => origin === o || origin.startsWith(o));
+	const isAllowed = isSameOrigin || allowedOrigins.some((allowed) => {
+		try { return new URL(allowed).origin === origin; } catch { return false; }
+	});
 	if (!isAllowed) {
 		console.warn(`[WS] Rejected connection from untrusted origin: ${origin}`);
 		try { ws.close(1008, "Unauthorized origin"); } catch {}
@@ -249,7 +268,7 @@ wss.on("connection", async (ws, req) => {
 	const isConnected = botConnected;
 	if (isConnected) {
 		ws.send(JSON.stringify({ type: "status", status: "connected" }));
-	} else if (lastQR) {
+	} else if (isAdmin && lastQR) {
 		ws.send(JSON.stringify({ type: "qr", qr: lastQR }));
 	}
 
@@ -279,7 +298,7 @@ wss.on("connection", async (ws, req) => {
 			if (!sock) throw new Error("Bot not connected");
 			
 			await sock.sendMessage(to.includes("@") ? to : to + "@s.whatsapp.net", { text: message });
-			console.log("Admin message sent to", to, ":", message);
+			console.log("Admin message sent to", to);
 			ws.send(JSON.stringify({ type: "success", success: "Message sent" }));
 		} catch (err) {
 			console.error("Error handling WebSocket message:", err);
@@ -317,7 +336,7 @@ async function startServer() {
 			} else {
 				const recipientJid = await normalizeJID(sock, to);
 				await sock.sendMessage(recipientJid, { text: message });
-				console.log("Admin API: Message sent to", to, ":", message);
+				console.log("Admin API: Message sent to", to);
 				performanceMonitor.incrementCommandCount();
 				return res.send({ message: "Message sent" });
 			}
