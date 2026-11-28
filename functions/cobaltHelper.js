@@ -251,9 +251,11 @@ const validateDownloadedFile = (filePath, expectedType = "auto") => {
 			"4d344120", // M4A
 		];
 
-		const hasVideo = videoSigs.some((s) => signature.startsWith(s));
-		const hasImage = imageSigs.some((s) => signature.startsWith(s));
-		const hasAudio = audioSigs.some((s) => signature.startsWith(s));
+		const isWebP = signature.startsWith("52494646") && signature.slice(16, 24) === "57454250";
+		const isWave = signature.startsWith("52494646") && signature.slice(16, 24) === "57415645";
+		const hasVideo = videoSigs.some((s) => signature.startsWith(s)) || signature.slice(8, 16) === "66747970";
+		const hasImage = !isWave && (isWebP || imageSigs.some((s) => signature.startsWith(s)));
+		const hasAudio = audioSigs.some((s) => signature.startsWith(s)) && !isWebP;
 
 		if (expectedType === "video" && !hasVideo)
 			return {
@@ -262,7 +264,7 @@ const validateDownloadedFile = (filePath, expectedType = "auto") => {
 				detected: hasImage ? "image" : hasAudio ? "audio" : "unknown",
 			};
 		if (expectedType === "audio" && !hasAudio && !hasVideo) return { valid: false, reason: "not_audio" };
-		if (expectedType === "photo" && !hasImage) return { valid: false, reason: "not_image" };
+		if ((expectedType === "photo" || expectedType === "image") && !hasImage) return { valid: false, reason: "not_image" };
 
 		return { valid: true, type: hasVideo ? "video" : hasImage ? "image" : hasAudio ? "audio" : "unknown" };
 	} catch (err) {
@@ -894,6 +896,52 @@ export async function ensureWhatsAppCompatibleMedia(filePath, audioOnly = false)
 			throw txErr;
 		}
 
+		// 1b. Still images (ffprobe reports images as 1-frame codec_type="video" with mjpeg/png/webp/etc.)
+		// Must be checked BEFORE video transcoding so images are never converted to MP4 videos.
+		if (!audioOnly && !audioStream) {
+			const IMAGE_CODECS = new Set(["mjpeg", "png", "webp", "bmp", "tiff", "avif", "heic"]);
+			const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".avif", ".heic"]);
+			const fileExtLower = path.extname(filePath).toLowerCase();
+			const fileCheck = validateDownloadedFile(filePath, "auto");
+			const isImageCodec = videoStream && IMAGE_CODECS.has(videoStream.codec_name);
+			const isImageFile = fileCheck.type === "image" || isImageCodec || IMAGE_EXTS.has(fileExtLower);
+
+			if (isImageFile) {
+				let targetExt = ".jpg";
+				if (videoStream?.codec_name === "png" || fileExtLower === ".png") targetExt = ".png";
+				else if (videoStream?.codec_name === "webp" || fileExtLower === ".webp") targetExt = ".webp";
+
+				if (targetExt === ".webp") {
+					const jpgOut = filePath.replace(/\.[^.]+$/, `_wa_${Date.now()}.jpg`);
+					try {
+						await new Promise((resolve, reject) => {
+							execFile(ffmpegBin, ["-y", "-i", filePath, "-q:v", "2", jpgOut], { timeout: 30000 }, (err, _stdout, stderr) => {
+								if (err) return reject(new Error(stderr || err.message));
+								resolve();
+							});
+						});
+						if (fs.existsSync(jpgOut) && fs.statSync(jpgOut).size > 0) {
+							memoryManager.safeUnlink(filePath);
+							memoryManager.markFileStatus(jpgOut, "ready");
+							return jpgOut;
+						}
+					} catch (webpErr) {
+						console.warn(`[MediaFix] WebP->JPG conversion failed (${webpErr.message}), returning original`);
+					}
+				}
+
+				if (fileExtLower === ".mp4" || fileExtLower === ".bin" || !fileExtLower) {
+					const fixedImgPath = filePath.replace(/\.[^.]+$/, "") + targetExt;
+					if (fixedImgPath !== filePath) {
+						fs.renameSync(filePath, fixedImgPath);
+						memoryManager.markFileStatus(fixedImgPath, "ready");
+						return fixedImgPath;
+					}
+				}
+				return filePath;
+			}
+		}
+
 		// 2. Video files
 		if (videoStream) {
 			const isH264 = videoStream.codec_name === "h264";
@@ -1299,6 +1347,17 @@ const downloadFromCobaltData = async (data, url, outputDir, audioOnly, signal, o
 		return false;
 	};
 
+	const IMAGE_URL_EXTS = ["jpg", "jpeg", "png", "webp", "gif", "bmp", "avif"];
+	const inferTypeFromMeta = (itemUrl, filename) => {
+		if (audioOnly) return "audio";
+		const extFromUrl = urlExt(itemUrl);
+		const extFromName = filename ? path.extname(filename).slice(1).toLowerCase() : null;
+		if ((extFromUrl && IMAGE_URL_EXTS.includes(extFromUrl)) || (extFromName && IMAGE_URL_EXTS.includes(extFromName))) {
+			return "photo";
+		}
+		return "auto";
+	};
+
 	if (data.status === "picker" && Array.isArray(data.picker)) {
 		if (audioOnly) {
 			if (data.url) {
@@ -1343,15 +1402,15 @@ const downloadFromCobaltData = async (data, url, outputDir, audioOnly, signal, o
 		}
 	} else if (data.status === "tunnel" || data.status === "redirect") {
 		if (data.url) {
-			items.push({ url: data.url, type: audioOnly ? "audio" : "auto" });
+			items.push({ url: data.url, type: inferTypeFromMeta(data.url, data.filename) });
 		}
 	} else if (data.status === "local-processing") {
 		if (Array.isArray(data.tunnel)) {
-			data.tunnel.forEach((tUrl) => items.push({ url: tUrl, type: audioOnly ? "audio" : "auto" }));
+			data.tunnel.forEach((tUrl) => items.push({ url: tUrl, type: inferTypeFromMeta(tUrl, data.filename) }));
 		}
 	} else if (data.status === "success" || data.status === "stream") {
 		if (data.url) {
-			items.push({ url: data.url, type: audioOnly ? "audio" : "auto" });
+			items.push({ url: data.url, type: inferTypeFromMeta(data.url, data.filename) });
 		}
 	}
 
@@ -1365,8 +1424,9 @@ const downloadFromCobaltData = async (data, url, outputDir, audioOnly, signal, o
 		const itemType = typeof itemObj === "string" ? "auto" : itemObj.type;
 		if (!itemUrl) continue;
 
-		const expectedType = audioOnly ? "audio" : itemType === "photo" ? "photo" : "video";
-		const ext = audioOnly ? ".mp3" : itemType === "photo" ? ".jpg" : ".mp4";
+		const isExplicitPhoto = itemType === "photo" || itemType === "image";
+		const expectedType = audioOnly ? "audio" : isExplicitPhoto ? "photo" : itemType === "video" ? "video" : "auto";
+		const ext = audioOnly ? ".mp3" : isExplicitPhoto ? ".jpg" : ".mp4";
 
 		const tempFile = outputDir
 			? path.join(outputDir, `cobalt_${Date.now()}_${crypto.randomUUID().split("-")[0]}${ext}`)
@@ -1435,8 +1495,15 @@ const downloadFromCobaltData = async (data, url, outputDir, audioOnly, signal, o
 			continue;
 		}
 
-		memoryManager.markFileStatus(tempFile, "ready");
-		downloadedFiles.push(tempFile);
+		let finalTempFile = tempFile;
+		if (validation.type === "image" && tempFile.toLowerCase().endsWith(".mp4")) {
+			const renamed = tempFile.replace(/\.mp4$/i, ".jpg");
+			fs.renameSync(tempFile, renamed);
+			finalTempFile = renamed;
+		}
+
+		memoryManager.markFileStatus(finalTempFile, "ready");
+		downloadedFiles.push(finalTempFile);
 	}
 
 	const finalFiles = [];
