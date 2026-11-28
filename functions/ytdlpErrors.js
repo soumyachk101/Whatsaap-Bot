@@ -87,9 +87,11 @@ export const classifyYtDlpError = (rawMsg, opts = {}) => {
 	//    or cookies is the recovery, retrying the same config is not.
 	if (has(/\b403\b|forbidden/)) return "http_403";
 
-	// 7. Permanent content conditions (order matters: deleted before unavailable)
+	// 7. Permanent content conditions (order matters: restricted/private before generic "isn't available")
+	if (has(/isn'?t available to everyone|can'?t be seen by certain audiences|\bprivate\b|only (channel )?members|membership/)) {
+		return "private_restricted";
+	}
 	if (has(/\bdeleted\b|has been removed|isn'?t available\b/)) return "deleted";
-	if (has(/\bprivate\b|only (channel )?members|membership/)) return "private_restricted";
 	if (has(/\bunavailable\b|cannot (be )?downloaded|video could not (be )?downloaded/)) return "video_unavailable";
 	if (has(/\blive(stream)?\b/)) return "live_stream";
 
