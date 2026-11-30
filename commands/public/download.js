@@ -170,6 +170,7 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 	}
 
 	let targetUrl = extractUrl(inputQuery);
+	const isDirectUrl = Boolean(targetUrl);
 
 	if (targetUrl) {
 		const remaining = inputQuery.replace(targetUrl, "").trim();
@@ -241,20 +242,15 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 				if (dlErr?.code === "cancelled" || (msgInfoObj?.signal?.aborted && /cancel/i.test(dlErr.message))) {
 					throw dlErr;
 				}
-				console.log(`[Universal DL] Audio download failed (${dlErr.message}), trying SoundCloud search fallback...`);
-				let searchFallbackTerm = inputQuery;
-				if (targetUrl && (targetUrl.includes("youtube.com") || targetUrl.includes("youtu.be"))) {
-					try {
-						const res = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(targetUrl)}&format=json`);
-						if (res.ok) {
-							const oembed = await res.json();
-							if (oembed?.title) {
-								searchFallbackTerm = oembed.title.replace(/#[a-zA-Z0-9_]+/g, "").replace(/\(.*?\)|\[.*?\]/g, "").trim();
-							}
-						}
-					} catch (_) {}
+				// Never fall back to a SoundCloud text search when the user supplied a
+				// direct link: searching SoundCloud for a URL or guessing from title
+				// can send an unrelated track instead of the requested link's audio.
+				if (isDirectUrl) {
+					throw dlErr;
 				}
-				if (searchFallbackTerm) {
+				const searchFallbackTerm = inputQuery.trim();
+				if (searchFallbackTerm && !isValidHttpUrl(searchFallbackTerm)) {
+					console.log(`[Universal DL] Audio search download failed (${dlErr.message}), trying SoundCloud fallback for "${searchFallbackTerm}"...`);
 					try {
 						downloadedPaths = await downloadWithYtDlp(`scsearch1:${searchFallbackTerm}`, null, true, msgInfoObj?.signal || null);
 					} catch (scErr) {

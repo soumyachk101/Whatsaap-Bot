@@ -1166,6 +1166,7 @@ export const downloadInstagramMedia = async (url, outputDir = null, audioOnly = 
 	}
 
 	const downloadedFiles = [];
+	let hadAudioCandidate = false;
 	for (let i = 0; i < items.length; i++) {
 		if (signal?.aborted) throw new Error("Download cancelled");
 		const item = items[i];
@@ -1174,6 +1175,7 @@ export const downloadInstagramMedia = async (url, outputDir = null, audioOnly = 
 		if (audioOnly) {
 			const hasMedia = Boolean(item.url) || (item.formats && item.formats.length > 0);
 			if (hasMedia) {
+				hadAudioCandidate = true;
 				console.log(`[Instagram DL] Downloading audio for item ${playlistIndex}...`);
 				const tempFile = path.join(outDir, `ig_audio_${Date.now()}_${playlistIndex}_${crypto.randomUUID().split("-")[0]}.mp3`);
 				memoryManager.markFileStatus(tempFile, "downloading");
@@ -1314,6 +1316,9 @@ export const downloadInstagramMedia = async (url, outputDir = null, audioOnly = 
 	}
 
 	if (finalFiles.length === 0) {
+		if (audioOnly && !hadAudioCandidate) {
+			throw new CobaltDownloadError("no_audio_stream", "This Instagram post contains only image(s) with no audio track.");
+		}
 		throw new Error("Instagram download yielded no valid files");
 	}
 
@@ -1824,6 +1829,9 @@ export const downloadViaCobalt = async (url, outputDir = null, audioOnly = false
 			if (igFiles && igFiles.length > 0) return igFiles;
 		} catch (igErr) {
 			console.warn(`[MediaDL] Instagram dedicated downloader failed: ${igErr.message}`);
+			if (igErr instanceof CobaltDownloadError && igErr.code === "no_audio_stream") {
+				throw igErr;
+			}
 		}
 	}
 

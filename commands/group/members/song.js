@@ -163,25 +163,18 @@ const handler = async (sock, msg, from, args, msgInfoObj) => {
 				}
 			);
 		} catch (dlErr) {
-			console.log(`[Song] Primary YouTube download failed (${dlErr.message}), trying SoundCloud search fallback...`);
 			// An abort (watchdog) surfaces as a cancelled error — do NOT run the
 			// SoundCloud fallback or send a stale error; just propagate.
 			if (dlErr?.code === "cancelled" || (msgInfoObj?.signal?.aborted && /cancel/i.test(dlErr.message))) {
 				throw dlErr;
 			}
-			let searchFallbackTerm = songQuery;
-			if (isDirectUrl && (URL.includes("youtube.com") || URL.includes("youtu.be"))) {
-				try {
-					const res = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(URL)}&format=json`);
-					if (res.ok) {
-						const oembed = await res.json();
-						if (oembed?.title) {
-							searchFallbackTerm = oembed.title.replace(/#[a-zA-Z0-9_]+/g, "").replace(/\(.*?\)|\[.*?\]/g, "").trim();
-						}
-					}
-				} catch (_) {}
+			// Never substitute a SoundCloud search result when the user gave a direct link.
+			if (isDirectUrl) {
+				throw dlErr;
 			}
-			if (searchFallbackTerm) {
+			const searchFallbackTerm = songQuery.trim();
+			if (searchFallbackTerm && !isValidHttpUrl(searchFallbackTerm)) {
+				console.log(`[Song] Primary search download failed (${dlErr.message}), trying SoundCloud fallback for "${searchFallbackTerm}"...`);
 				try {
 					downloadedPaths = await downloadWithYtDlp(
 						`scsearch1:${searchFallbackTerm}`,
